@@ -1,25 +1,57 @@
 <?php
 /**
- * Session, CSRF and auth helpers.
+ * Session, CSRF, Role-Based Access Control (Student / Teacher Admin / Super Admin).
  */
 declare(strict_types=1);
 
 require_once __DIR__ . '/db.php';
+require_once __DIR__ . '/security.php';
+
+send_security_headers();
+
+if (APP_FORCE_HTTPS && PHP_SAPI !== 'cli' && !is_https_request()) {
+    $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
+    $uri  = $_SERVER['REQUEST_URI'] ?? '/';
+    header('Location: https://' . $host . $uri, true, 301);
+    exit;
+}
 
 function start_session(): void
 {
     if (session_status() === PHP_SESSION_ACTIVE) {
         return;
     }
+
+    ini_set('session.use_strict_mode', '1');
+    ini_set('session.use_only_cookies', '1');
+
     session_name(SESSION_NAME);
     session_set_cookie_params([
         'lifetime' => SESSION_LIFETIME,
         'path'     => '/',
         'httponly' => true,
         'samesite' => 'Lax',
-        'secure'   => !empty($_SERVER['HTTPS']),
+        'secure'   => is_https_request(),
     ]);
     session_start();
+
+    $now = time();
+    if (isset($_SESSION['_created_at']) && ($now - (int) $_SESSION['_created_at']) > SESSION_LIFETIME) {
+        logout_user();
+        session_start();
+    }
+    if (isset($_SESSION['_last_activity']) && ($now - (int) $_SESSION['_last_activity']) > SESSION_IDLE_TIMEOUT) {
+        $wasLoggedIn = !empty($_SESSION['user_id']);
+        logout_user();
+        session_start();
+        if ($wasLoggedIn) {
+            $_SESSION['_flash']['error'] = 'Your session expired due to inactivity. Please sign in again.';
+        }
+    }
+    if (!isset($_SESSION['_created_at'])) {
+        $_SESSION['_created_at'] = $now;
+    }
+    $_SESSION['_last_activity'] = $now;
 
     if (!isset($_SESSION[CSRF_TOKEN_KEY])) {
         $_SESSION[CSRF_TOKEN_KEY] = bin2hex(random_bytes(32));
@@ -34,17 +66,41 @@ function csrf_token(): string
 
 function csrf_field(): string
 {
-    return '<input type="hidden" name="csrf_token" value="' . htmlspecialchars(csrf_token(), ENT_QUOTES) . '">';
+    return '<input type="hidden" name="csrf_token" value="' . htmlspecialchars(csrf_token(), ENT_QUOTES, 'UTF-8') . '">';
 }
 
 function verify_csrf(): void
 {
     start_session();
-    $token = $_POST['csrf_token'] ?? $_GET['csrf_token'] ?? '';
-    if (!is_string($token) || !hash_equals($_SESSION[CSRF_TOKEN_KEY] ?? '', $token)) {
-        http_response_code(419);
-        die('Invalid or expired CSRF token. Please go back and try again.');
+    // Accept token from POST body or X-CSRF-Token header (for fetch/autosave requests).
+    $token = $_POST['csrf_token'] ?? $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '';
+    if (!is_string($token) || $token === '' || !hash_equals($_SESSION[CSRF_TOKEN_KEY] ?? '', $token)) {
+        http_response_code(403);
+        if (str_contains($_SERVER['HTTP_ACCEPT'] ?? '', 'application/json')) {
+            header('Content-Type: application/json');
+            echo json_encode(['ok' => false, 'error' => 'Invalid or expired security token.']);
+            exit;
+        }
+        die('Invalid or expired security token. Please go back, refresh, and try again.');
     }
+}
+
+// ---------- Role Helpers ----------
+function is_teacher_role(string $role): bool
+{
+    // Legacy 'admin' accounts are scoped to Teacher Admin privileges by default.
+    // Only an explicit 'super_admin' role grants Super Admin access.
+    return in_array($role, ['teacher', 'admin'], true);
+}
+
+function is_super_admin_role(string $role): bool
+{
+    return $role === 'super_admin';
+}
+
+function is_any_staff_role(string $role): bool
+{
+    return is_teacher_role($role) || is_super_admin_role($role);
 }
 
 // ---------- User auth ----------
@@ -55,12 +111,23 @@ function current_user(): ?array
         return null;
     }
     try {
-        $stmt = db()->prepare('SELECT id, name, email, gender, college, mobile, role, created_at FROM users WHERE id = ? LIMIT 1');
-        $stmt->execute([$_SESSION['user_id']]);
+        $cols = 'id, name, email, gender, college, mobile, role, is_active, created_at';
+        if (db_has_column('users', 'roll_no')) {
+            $cols .= ', roll_no, department, year_semester, mfa_enabled, last_login_at';
+        }
+        if (db_has_column('users', 'deleted_at')) {
+            $cols .= ', deleted_at';
+        }
+        $stmt = db()->prepare("SELECT {$cols} FROM users WHERE id = ? LIMIT 1");
+        $stmt->execute([(int) $_SESSION['user_id']]);
         $u = $stmt->fetch();
-        return $u ?: null;
+        if (!$u || !(int) ($u['is_active'] ?? 0) || !empty($u['deleted_at'])) {
+            // Immediately invalidate sessions for disabled/soft-deleted accounts.
+            unset($_SESSION['user_id'], $_SESSION['super_admin_mfa_ok']);
+            return null;
+        }
+        return $u;
     } catch (Throwable $e) {
-        // DB not ready (e.g. running install.php on a fresh setup). Treat as logged out.
         return null;
     }
 }
@@ -69,28 +136,99 @@ function require_login(string $redirect = 'login.php'): array
 {
     $u = current_user();
     if (!$u) {
-        header('Location: ' . base_url($redirect));
-        exit;
+        redirect($redirect);
+    }
+    send_no_cache_headers();
+    return $u;
+}
+
+function require_student(): array
+{
+    $u = require_login('login.php');
+    if ($u['role'] !== 'student') {
+        if (is_super_admin_role($u['role'])) {
+            redirect('superadmin/dashboard.php');
+        }
+        redirect('admin/dashboard.php');
     }
     return $u;
 }
 
-function require_admin(string $redirect = 'admin/login.php'): array
+/**
+ * Enforces Teacher Admin access on the server (teacher or legacy admin).
+ * Super Admin should use the separate /superadmin interface.
+ */
+function require_teacher(string $redirect = 'admin/login.php'): array
 {
     $u = require_login($redirect);
-    if (($u['role'] ?? '') !== 'admin') {
-        header('Location: ' . base_url($redirect));
-        exit;
+    if (!is_teacher_role($u['role'])) {
+        if (is_super_admin_role($u['role'])) {
+            // Allow read-only view only where explicitly permitted; otherwise keep separate.
+            return $u;
+        }
+        http_response_code(403);
+        flash('error', 'Access restricted to authorized faculty administrators.');
+        redirect($redirect);
     }
     return $u;
 }
 
-function login_user(int $userId): void
+/**
+ * Backward-compatible alias for legacy includes.
+ */
+function require_admin(string $redirect = 'admin/login.php'): array
+{
+    return require_teacher($redirect);
+}
+
+/**
+ * Strictly enforces Super Admin authorization on every privileged route & action.
+ * Never relies on hidden URLs or UI visibility.
+ */
+function require_super_admin(): array
+{
+    start_session();
+    $u = current_user();
+    if (!$u || !is_super_admin_role($u['role'])) {
+        http_response_code(403);
+        audit_log($u, 'unauthorized_superadmin_access', 'security', null, null, ['uri' => $_SERVER['REQUEST_URI'] ?? '']);
+        die('<!doctype html><html><head><meta charset="utf-8"><title>403 Forbidden</title></head><body style="font-family:system-ui,sans-serif;text-align:center;padding:6rem 1rem;background:#F7F7F8;color:#171717"><h1>403 — Access Denied</h1><p>You are not authorized to access this resource.</p><a href="' . htmlspecialchars(base_url('index.php'), ENT_QUOTES, 'UTF-8') . '" style="color:#8B1020">Return to portal</a></body></html>');
+    }
+
+    // Optional allow-list pinning to the designated Super Admin email.
+    if (SUPERADMIN_EMAIL !== '' && strcasecmp($u['email'], SUPERADMIN_EMAIL) !== 0) {
+        http_response_code(403);
+        audit_log($u, 'superadmin_email_pin_mismatch', 'security', (int) $u['id']);
+        die('Access denied.');
+    }
+
+    // If MFA is enabled for this Super Admin, verify MFA session flag.
+    if (!empty($u['mfa_enabled']) && empty($_SESSION['super_admin_mfa_ok'])) {
+        redirect('superadmin/login.php');
+    }
+
+    send_no_cache_headers();
+    return $u;
+}
+
+function login_user(int $userId, bool $mfaVerified = false): void
 {
     start_session();
     session_regenerate_id(true);
     $_SESSION['user_id'] = $userId;
+    $_SESSION['_created_at'] = time();
+    $_SESSION['_last_activity'] = time();
+    $_SESSION['super_admin_mfa_ok'] = $mfaVerified;
     $_SESSION[CSRF_TOKEN_KEY] = bin2hex(random_bytes(32));
+
+    if (db_has_column('users', 'last_login_at')) {
+        try {
+            db()->prepare('UPDATE users SET last_login_at = NOW(), last_login_ip = ? WHERE id = ?')
+                ->execute([client_ip(), $userId]);
+        } catch (Throwable $e) {
+            // Non-fatal
+        }
+    }
 }
 
 function logout_user(): void
@@ -102,20 +240,25 @@ function logout_user(): void
         setcookie(session_name(), '', time() - 42000, $p['path'], $p['domain'], $p['secure'], $p['httponly']);
     }
     session_destroy();
+    send_no_cache_headers();
+    if (!headers_sent()) {
+        header('Clear-Site-Data: "cache", "storage"');
+    }
 }
 
-// ---------- Helpers ----------
+// ---------- URL & Output Helpers ----------
 function base_url(string $path = ''): string
 {
-    $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+    $scheme = is_https_request() ? 'https' : 'http';
     $host   = $_SERVER['HTTP_HOST'] ?? 'localhost';
     $script = $_SERVER['SCRIPT_NAME'] ?? '';
     $base   = rtrim(str_replace('\\', '/', dirname($script)), '/');
 
-    // Always normalize $base to the project root so callers can pass paths
-    // like "admin/dashboard.php" from anywhere without doubling the prefix.
-    if (str_ends_with($base, '/admin')) {
-        $base = substr($base, 0, -6);
+    foreach (['/admin', '/superadmin', '/cli'] as $suffix) {
+        if (str_ends_with($base, $suffix)) {
+            $base = substr($base, 0, -strlen($suffix));
+            break;
+        }
     }
 
     return $scheme . '://' . $host . $base . '/' . ltrim($path, '/');
@@ -144,4 +287,12 @@ function redirect(string $path): void
 {
     header('Location: ' . base_url($path));
     exit;
+}
+
+function require_post(): void
+{
+    if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+        http_response_code(405);
+        die('Method Not Allowed.');
+    }
 }

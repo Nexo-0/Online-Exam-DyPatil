@@ -1,8 +1,20 @@
 # Environment / secrets
 config/config.local.php
+config/.hmac.key
 .env
 .env.local
+.env.*
+!.env.example
 *.local
+
+# Answer-key CSVs & database dumps (NEVER commit or deploy real banks/dumps)
+*.csv
+*.sql.gz
+*.sql.bak
+*_backup*.sql
+*_pre_*.sql
+dumps/
+backups/
 
 # Uploads
 uploads/*
@@ -20,9 +32,11 @@ uploads/*
 Thumbs.db
 desktop.ini
 
-# Logs
+# Logs & temporary artifacts
 *.log
 error_log
+emigrationsmigrate.php
+scratch/
 
 # Composer / vendor (none used, but future-proof)
 /vendor/

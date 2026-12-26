@@ -1,70 +1,82 @@
 <?php
+/**
+ * Student Examination Entry Page (minimal, batch-aware).
+ */
+declare(strict_types=1);
+
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/functions.php';
 
-$me = require_login();
-if ($me['role'] !== 'student') redirect('admin/dashboard.php');
+$me = require_student();
+$pdo = db();
 
-$pdo    = db();
-$search = clean_string($_GET['q'] ?? '', 100);
-$tag    = clean_string($_GET['tag'] ?? '', 60);
+$exams = $pdo->query("
+    SELECT q.*, (SELECT COUNT(*) FROM questions WHERE quiz_id = q.id AND is_active = 1) AS qcount
+    FROM quizzes q
+    WHERE q.is_published = 1 AND q.is_archived = 0
+    ORDER BY q.created_at DESC
+")->fetchAll();
 
-$sql = "SELECT q.*, (SELECT COUNT(*) FROM questions WHERE quiz_id = q.id) AS qcount
-        FROM quizzes q WHERE q.is_published = 1";
-$args = [];
-if ($search !== '') { $sql .= " AND q.title LIKE ?"; $args[] = "%$search%"; }
-if ($tag    !== '') { $sql .= " AND q.tag = ?";     $args[] = $tag; }
-$sql .= " ORDER BY q.created_at DESC";
-
-$stmt = $pdo->prepare($sql);
-$stmt->execute($args);
-$quizzes = $stmt->fetchAll();
-
-$tags = $pdo->query("SELECT DISTINCT tag FROM quizzes WHERE is_published=1 AND tag IS NOT NULL AND tag<>'' ORDER BY tag")->fetchAll(PDO::FETCH_COLUMN);
-
-$pageTitle = 'Exams';
+$pageTitle = 'Examination';
 $activeNav = 'exams';
 include __DIR__ . '/includes/header.php';
 ?>
 <div class="container py-4">
-  <div class="d-flex flex-wrap justify-content-between align-items-end mb-4 gap-2">
+  <div class="page-header">
     <div>
-      <h2 class="mb-1">Browse exams</h2>
-      <p class="text-muted mb-0"><?= count($quizzes) ?> exams ready to take.</p>
+      <div class="dypp-eyebrow mb-1">Assessment Portal</div>
+      <h2 class="mb-0">Scheduled Examinations</h2>
+      <p class="text-muted small mb-0">View active examinations and availability windows.</p>
     </div>
-    <form class="d-flex flex-wrap gap-2">
-      <input class="form-control" type="search" name="q" value="<?= e($search) ?>" placeholder="Search exams…">
-      <select class="form-select" name="tag" onchange="this.form.submit()">
-        <option value="">All tags</option>
-        <?php foreach ($tags as $t): ?>
-          <option value="<?= e($t) ?>" <?= $tag===$t?'selected':'' ?>><?= e($t) ?></option>
-        <?php endforeach; ?>
-      </select>
-      <button class="btn btn-primary"><i class="bi bi-search"></i></button>
-    </form>
   </div>
 
-  <?php if (!$quizzes): ?>
-    <div class="card p-5 text-center text-muted">
-      <i class="bi bi-inbox" style="font-size:2.5rem"></i>
-      <p class="mt-3 mb-0">No exams match your filters.</p>
+  <?php if (!$exams): ?>
+    <div class="card p-5 text-center text-muted anim-fade-up">
+      <i class="bi bi-journal-x fs-1 opacity-50"></i>
+      <p class="mt-2 mb-0">No examination is currently published.</p>
     </div>
   <?php else: ?>
     <div class="row g-3">
-      <?php foreach ($quizzes as $q): ?>
-        <div class="col-md-6 col-lg-4">
-          <div class="card exam-card h-100 p-4">
-            <div class="d-flex justify-content-between align-items-start mb-2">
-              <span class="exam-tag"><?= e($q['tag'] ?: 'General') ?></span>
-              <small class="text-muted"><i class="bi bi-stopwatch"></i> <?= (int) $q['duration_minutes'] ?> min</small>
+      <?php foreach ($exams as $q):
+        $access = check_student_exam_access($pdo, (int) $me['id'], $q);
+        $elig   = check_student_attempt_eligibility($pdo, (int) $me['id'], $q);
+
+        $ipStmt = $pdo->prepare("SELECT id FROM attempts WHERE user_id = ? AND quiz_id = ? AND status = 'in_progress' ORDER BY id DESC LIMIT 1");
+        $ipStmt->execute([$me['id'], $q['id']]);
+        $inProg = $ipStmt->fetch();
+
+        $doneStmt = $pdo->prepare("SELECT id FROM attempts WHERE user_id = ? AND quiz_id = ? AND status <> 'in_progress' ORDER BY submitted_at DESC LIMIT 1");
+        $doneStmt->execute([$me['id'], $q['id']]);
+        $done = $doneStmt->fetch();
+      ?>
+        <div class="col-md-6">
+          <div class="card exam-card h-100 p-4 d-flex flex-column anim-fade-up">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+              <span class="dypp-tag"><?= e($q['course_code'] ?: ($q['tag'] ?: 'Exam')) ?></span>
+              <span class="small text-muted tabular-nums">
+                <?= !empty($q['duration_minutes']) ? (int) $q['duration_minutes'] . ' min' : 'Duration pending' ?>
+              </span>
             </div>
-            <h5 class="mt-2"><?= e($q['title']) ?></h5>
-            <p class="text-muted small flex-grow-1"><?= e($q['intro'] ?: 'A quick test to check your knowledge.') ?></p>
-            <div class="d-flex justify-content-between align-items-center mt-3">
-              <small class="text-muted"><i class="bi bi-list-check"></i> <?= (int) $q['qcount'] ?> questions</small>
-              <a href="<?= e(base_url('take-exam.php?quiz=' . (int) $q['id'])) ?>" class="btn btn-primary btn-sm">
-                Start <i class="bi bi-arrow-right"></i>
-              </a>
+            <h5 class="fw-bold mb-2"><?= e($q['title']) ?></h5>
+            <p class="small text-muted flex-grow-1 mb-3"><?= (int) $q['qcount'] ?> questions &middot; Independent shuffle per student.</p>
+
+            <?php if (!empty($access['batch'])): ?>
+              <div class="small bg-soft rounded p-2 px-3 mb-3">
+                <strong><?= e($access['batch']['name']) ?></strong>:
+                <?= e(date('d M Y, H:i', strtotime($access['batch']['starts_at']))) ?> – <?= e(date('H:i', strtotime($access['batch']['ends_at']))) ?>
+              </div>
+            <?php endif; ?>
+
+            <div class="pt-3 border-top">
+              <?php if ($inProg): ?>
+                <a href="<?= e(base_url('take-exam.php?quiz=' . (int) $q['id'])) ?>" class="btn btn-primary w-100">Resume Examination</a>
+              <?php elseif ($access['allowed'] && $elig['allowed']): ?>
+                <a href="<?= e(base_url('exam-instructions.php?quiz=' . (int) $q['id'])) ?>" class="btn btn-primary w-100">View Instructions &amp; Start</a>
+              <?php elseif ($done): ?>
+                <a href="<?= e(base_url('result.php?id=' . (int) $done['id'])) ?>" class="btn btn-outline-primary w-100">View Final Score</a>
+              <?php else: ?>
+                <div class="small text-muted"><i class="bi bi-lock me-1"></i><?= e($access['reason'] ?: $elig['reason']) ?></div>
+              <?php endif; ?>
             </div>
           </div>
         </div>

@@ -1,0 +1,31 @@
+# DY Patil Polytechnic, Ambi — Security & Access Control Rules
+Options -Indexes
+
+# Disable server signature if allowed
+ServerSignature Off
+
+# Block direct HTTP access to sensitive files and extensions
+<FilesMatch "\.(sql|sqlite|db|csv|bak|old|log|env|local|ini|md|yml|yaml|git.*|sh|bat|ps1)$">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
+
+# Protect internal directories even if mod_rewrite is enabled
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteRule ^(config|database|includes|cli|\.git)(/|$) - [F,L,NC]
+</IfModule>
+
+# Recommended HTTP security headers
+<IfModule mod_headers.c>
+  Header always set X-Content-Type-Options "nosniff"
+  Header always set X-Frame-Options "SAMEORIGIN"
+  Header always set Referrer-Policy "strict-origin-when-cross-origin"
+  Header always set Permissions-Policy "camera=(), microphone=(), geolocation=()"
+  Header always set X-XSS-Protection "1; mode=block"
+</IfModule>

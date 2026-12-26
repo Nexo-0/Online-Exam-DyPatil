@@ -1,6 +1,6 @@
 <?php
 /**
- * PDO database connection (singleton).
+ * PDO database connection (singleton) & lightweight schema inspection helpers.
  */
 declare(strict_types=1);
 
@@ -31,14 +31,57 @@ function db(): PDO
     try {
         $pdo = new PDO($dsn, DB_USER, DB_PASS, $options);
     } catch (PDOException $e) {
+        error_log('DB connection error: ' . $e->getMessage());
         if (APP_DEBUG) {
             http_response_code(500);
-            die('Database connection failed: ' . htmlspecialchars($e->getMessage()));
+            die('Database connection failed: ' . htmlspecialchars($e->getMessage(), ENT_QUOTES, 'UTF-8'));
         }
-        error_log('DB connection error: ' . $e->getMessage());
         http_response_code(500);
-        die('Database unavailable. Please try again later.');
+        die('The examination service is temporarily unavailable. Please try again later.');
     }
 
     return $pdo;
+}
+
+/**
+ * Checks whether a table exists in the active database (cached per request).
+ */
+function db_has_table(string $table): bool
+{
+    static $cache = [];
+    if (array_key_exists($table, $cache)) {
+        return $cache[$table];
+    }
+    try {
+        $stmt = db()->prepare(
+            'SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?'
+        );
+        $stmt->execute([$table]);
+        $cache[$table] = ((int) $stmt->fetchColumn()) > 0;
+    } catch (Throwable $e) {
+        $cache[$table] = false;
+    }
+    return $cache[$table];
+}
+
+/**
+ * Checks whether a column exists on a table in the active database (cached per request).
+ */
+function db_has_column(string $table, string $column): bool
+{
+    static $cache = [];
+    $key = $table . '.' . $column;
+    if (array_key_exists($key, $cache)) {
+        return $cache[$key];
+    }
+    try {
+        $stmt = db()->prepare(
+            'SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?'
+        );
+        $stmt->execute([$table, $column]);
+        $cache[$key] = ((int) $stmt->fetchColumn()) > 0;
+    } catch (Throwable $e) {
+        $cache[$key] = false;
+    }
+    return $cache[$key];
 }

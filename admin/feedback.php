@@ -1,54 +1,78 @@
 <?php
+/**
+ * Teacher Admin — Student Feedback inbox (POST-only actions + CSRF).
+ */
+declare(strict_types=1);
+
 require_once __DIR__ . '/../includes/auth.php';
 require_once __DIR__ . '/../includes/functions.php';
 
-$admin = require_admin();
+$admin = require_teacher();
 $pdo   = db();
-$action = $_GET['action'] ?? 'list';
-$id     = (int) ($_GET['id'] ?? 0);
 
-if ($action === 'mark' && $id > 0) {
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     verify_csrf();
-    $pdo->prepare("UPDATE feedback SET is_read = 1 - is_read WHERE id=?")->execute([$id]);
-    redirect('admin/feedback.php');
-}
-if ($action === 'delete' && $id > 0) {
-    verify_csrf();
-    $pdo->prepare("DELETE FROM feedback WHERE id=?")->execute([$id]);
-    flash('success','Feedback deleted.');
-    redirect('admin/feedback.php');
+    $action = (string) ($_POST['action'] ?? '');
+    $id     = (int) ($_POST['id'] ?? 0);
+    if ($action === 'mark' && $id > 0) {
+        $pdo->prepare('UPDATE feedback SET is_read = 1 - is_read WHERE id = ?')->execute([$id]);
+        redirect('admin/feedback.php');
+    }
+    if ($action === 'delete' && $id > 0) {
+        $pdo->prepare('DELETE FROM feedback WHERE id = ?')->execute([$id]);
+        audit_log($admin, 'feedback_deleted', 'feedback', $id);
+        flash('success', 'Feedback entry deleted.');
+        redirect('admin/feedback.php');
+    }
 }
 
-$rows = $pdo->query("SELECT * FROM feedback ORDER BY is_read ASC, created_at DESC")->fetchAll();
+$rows = $pdo->query('SELECT * FROM feedback ORDER BY is_read ASC, created_at DESC')->fetchAll();
 
-$pageTitle = 'Admin · Feedback';
+$pageTitle = 'Teacher Admin · Feedback';
 include __DIR__ . '/../includes/header.php';
 $adminActive = 'feedback';
 include __DIR__ . '/_nav.php';
 ?>
 <div class="container">
-  <h3 class="mb-3">Feedback</h3>
+  <div class="page-header">
+    <div>
+      <h3 class="mb-0">Feedback Inbox</h3>
+      <p class="text-muted small mb-0"><?= count($rows) ?> submission(s) received.</p>
+    </div>
+  </div>
+
   <?php if (!$rows): ?>
-    <div class="card p-5 text-center text-muted">No feedback yet.</div>
+    <div class="card p-5 text-center text-muted">No feedback received yet.</div>
   <?php else: ?>
     <div class="vstack gap-3">
       <?php foreach ($rows as $f): ?>
-        <div class="card p-3 <?= $f['is_read']?'':'border-start border-primary border-3' ?>">
-          <div class="d-flex justify-content-between align-items-start gap-2">
+        <div class="card p-4 <?= $f['is_read'] ? '' : 'border-start border-4' ?>" style="<?= $f['is_read'] ? '' : 'border-left-color:var(--dypp-maroon) !important' ?>">
+          <div class="d-flex flex-wrap justify-content-between align-items-start gap-2">
             <div>
-              <h6 class="mb-1"><?= e($f['subject']) ?> <?php if (!$f['is_read']): ?><span class="badge bg-primary">New</span><?php endif; ?></h6>
+              <h6 class="fw-bold mb-1">
+                <?= e($f['subject']) ?>
+                <?php if (!$f['is_read']): ?><span class="dypp-tag ms-1">New</span><?php endif; ?>
+              </h6>
               <small class="text-muted"><?= e($f['name']) ?> &middot; <?= e($f['email']) ?> &middot; <?= e(date('d M Y, H:i', strtotime($f['created_at']))) ?></small>
             </div>
-            <div class="text-warning small">
-              <?php for ($i=0;$i<(int)$f['rating'];$i++): ?>★<?php endfor; ?>
-              <?php for ($i=(int)$f['rating'];$i<5;$i++): ?><span class="text-muted">☆</span><?php endfor; ?>
+            <div style="color:var(--dypp-gold)">
+              <?= str_repeat('★', (int) $f['rating']) ?><span class="text-muted"><?= str_repeat('☆', max(0, 5 - (int) $f['rating'])) ?></span>
             </div>
           </div>
-          <p class="mt-2 mb-2" style="white-space:pre-wrap"><?= e($f['message']) ?></p>
-          <div class="text-end small">
-            <a class="text-decoration-none" href="<?= e(base_url('admin/feedback.php?action=mark&id='.(int)$f['id'].'&csrf_token='.urlencode(csrf_token()))) ?>"><?= $f['is_read']?'Mark unread':'Mark read' ?></a>
-            &middot;
-            <a class="text-decoration-none text-danger" href="<?= e(base_url('admin/feedback.php?action=delete&id='.(int)$f['id'].'&csrf_token='.urlencode(csrf_token()))) ?>" data-confirm="Delete this feedback?">Delete</a>
+          <p class="mt-3 mb-3 small" style="white-space:pre-wrap"><?= e($f['message']) ?></p>
+          <div class="d-flex justify-content-end gap-2">
+            <form method="post" class="d-inline">
+              <?= csrf_field() ?>
+              <input type="hidden" name="action" value="mark">
+              <input type="hidden" name="id" value="<?= (int) $f['id'] ?>">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"><?= $f['is_read'] ? 'Mark unread' : 'Mark read' ?></button>
+            </form>
+            <form method="post" class="d-inline" data-confirm-submit="Delete this feedback message?">
+              <?= csrf_field() ?>
+              <input type="hidden" name="action" value="delete">
+              <input type="hidden" name="id" value="<?= (int) $f['id'] ?>">
+              <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>
+            </form>
           </div>
         </div>
       <?php endforeach; ?>

@@ -1,153 +1,166 @@
 <?php
+/**
+ * Minimal Student Dashboard (strictly NO leaderboard, accuracy stats, or answer review).
+ */
+declare(strict_types=1);
+
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/functions.php';
 
-$me = require_login();
-if ($me['role'] !== 'student') redirect('admin/dashboard.php');
-
+$me = require_student();
 $pdo = db();
 
-$stats = $pdo->prepare("
-    SELECT
-        COUNT(*) AS attempts,
-        COALESCE(SUM(score), 0) AS total_score,
-        COALESCE(AVG(CASE WHEN total_marks>0 THEN (score*100.0/total_marks) END), 0) AS avg_percent,
-        COALESCE(MAX(CASE WHEN total_marks>0 THEN (score*100.0/total_marks) END), 0) AS best_percent
-    FROM attempts WHERE user_id = ?
-");
-$stats->execute([$me['id']]);
-$st = $stats->fetch();
+$exams = $pdo->query("
+    SELECT q.*,
+           (SELECT COUNT(*) FROM questions WHERE quiz_id = q.id AND is_active = 1) AS qcount
+    FROM quizzes q
+    WHERE q.is_published = 1
+    ORDER BY q.created_at DESC
+")->fetchAll();
 
-$quizCount = (int) $pdo->query("SELECT COUNT(*) FROM quizzes WHERE is_published=1")->fetchColumn();
+// Determine status for each published exam (access + attempt state)
+$examCards = [];
+foreach ($exams as $ex) {
+    $access = check_student_exam_access($pdo, (int) $me['id'], $ex);
+    $elig   = check_student_attempt_eligibility($pdo, (int) $me['id'], $ex);
 
-$recent = $pdo->prepare("
-    SELECT a.*, q.title AS quiz_title, q.tag
-    FROM attempts a
-    JOIN quizzes q ON q.id = a.quiz_id
-    WHERE a.user_id = ?
-    ORDER BY a.submitted_at DESC
-    LIMIT 5
-");
-$recent->execute([$me['id']]);
-$recentAttempts = $recent->fetchAll();
+    $ipStmt = $pdo->prepare("SELECT id, deadline_at FROM attempts WHERE user_id = ? AND quiz_id = ? AND status = 'in_progress' ORDER BY id DESC LIMIT 1");
+    $ipStmt->execute([$me['id'], $ex['id']]);
+    $inProgress = $ipStmt->fetch() ?: null;
 
-// Chart: last 10 attempts (oldest -> newest) by percent.
-$chart = $pdo->prepare("
-    SELECT submitted_at, score, total_marks
-    FROM attempts WHERE user_id = ?
-    ORDER BY submitted_at DESC LIMIT 10
-");
-$chart->execute([$me['id']]);
-$chartRows = array_reverse($chart->fetchAll());
+    $doneStmt = $pdo->prepare("SELECT id, status, submitted_at FROM attempts WHERE user_id = ? AND quiz_id = ? AND status <> 'in_progress' ORDER BY submitted_at DESC LIMIT 1");
+    $doneStmt->execute([$me['id'], $ex['id']]);
+    $latestCompleted = $doneStmt->fetch() ?: null;
+
+    $examCards[] = [
+        'quiz'       => $ex,
+        'access'     => $access,
+        'elig'       => $elig,
+        'in_prog'    => $inProgress,
+        'latest'     => $latestCompleted,
+    ];
+}
 
 $pageTitle = 'Dashboard';
 $activeNav = 'dashboard';
 include __DIR__ . '/includes/header.php';
 ?>
 <div class="container py-4">
-  <div class="d-flex flex-wrap justify-content-between align-items-end mb-4 gap-2">
-    <div>
-      <h2 class="mb-1">Hello, <?= e(explode(' ', $me['name'])[0]) ?> 👋</h2>
-      <p class="text-muted mb-0">Here's your exam performance at a glance.</p>
-    </div>
-    <a href="<?= e(base_url('exams.php')) ?>" class="btn btn-primary"><i class="bi bi-pencil-square"></i> Browse exams</a>
-  </div>
-
-  <div class="row g-3 mb-4">
-    <?php
-    $cards = [
-      ['Attempts',     (int) $st['attempts'],              'bi-clipboard-check',  'primary'],
-      ['Total score',  (int) $st['total_score'],           'bi-stars',            'success'],
-      ['Average %',    number_format((float) $st['avg_percent'], 1) . '%', 'bi-graph-up', 'info'],
-      ['Best %',       number_format((float) $st['best_percent'], 1) . '%', 'bi-trophy', 'warning'],
-    ];
-    foreach ($cards as [$label,$value,$icon,$color]):
-    ?>
-      <div class="col-6 col-lg-3">
-        <div class="card p-3 h-100">
-          <div class="d-flex justify-content-between align-items-center">
-            <div>
-              <div class="text-muted small text-uppercase"><?= e($label) ?></div>
-              <div class="fs-3 fw-bold mt-1"><?= e((string) $value) ?></div>
-            </div>
-            <div class="feature-icon text-<?= e($color) ?>" style="color:inherit"><i class="bi <?= e($icon) ?>"></i></div>
-          </div>
-        </div>
+  <div class="card card-elevated p-4 mb-4 anim-fade-up border-top border-4" style="border-top-color:var(--dypp-maroon) !important">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-3">
+      <div>
+        <div class="dypp-eyebrow mb-1"><?= e(APP_NAME) ?></div>
+        <h2 class="fw-bold mb-1">Welcome, <?= e($me['name']) ?></h2>
+        <p class="small mb-1 fw-medium text-body"><?= e(APP_SUBJECT_NAME) ?></p>
+        <p class="text-muted small mb-0">
+          Roll Number: <strong class="text-body tabular-nums"><?= e($me['roll_no'] ?: 'Not Assigned') ?></strong>
+          &middot; <?= e(APP_DEPARTMENT) ?>
+          &middot; Course <?= e(APP_COURSE_CODE) ?>
+          &middot; AY <?= e(APP_ACADEMIC_YEAR) ?>
+        </p>
       </div>
-    <?php endforeach; ?>
+      <div class="d-flex gap-2">
+        <a href="<?= e(base_url('exams.php')) ?>" class="btn btn-primary"><i class="bi bi-journal-text me-1"></i> Examination</a>
+        <a href="<?= e(base_url('profile.php')) ?>" class="btn btn-outline-secondary"><i class="bi bi-person-gear me-1"></i> Account</a>
+      </div>
+    </div>
   </div>
 
   <div class="row g-4">
     <div class="col-lg-8">
-      <div class="card p-4 h-100">
-        <div class="d-flex justify-content-between align-items-center mb-2">
-          <h5 class="mb-0"><i class="bi bi-graph-up"></i> Recent score trend</h5>
-          <a class="small" href="<?= e(base_url('history.php')) ?>">Full history &rarr;</a>
+      <h5 class="fw-bold mb-3"><i class="bi bi-journal-check text-maroon me-1"></i> Examination Availability</h5>
+      <?php if (!$examCards): ?>
+        <div class="card p-5 text-center text-muted anim-fade-up">
+          <i class="bi bi-hourglass-split fs-1 opacity-50"></i>
+          <h6 class="mt-3 mb-1">No examination is currently open</h6>
+          <p class="small mb-0">Please wait for your faculty supervisor to publish your scheduled examination.</p>
         </div>
-        <?php if (!$chartRows): ?>
-          <div class="text-center text-muted py-5">
-            <i class="bi bi-bar-chart" style="font-size:2rem"></i>
-            <p class="mb-0 mt-2">Take your first exam to see your trend here.</p>
-          </div>
-        <?php else: ?>
-          <canvas id="trendChart" height="120"></canvas>
-          <script>
-            window.addEventListener('DOMContentLoaded', () => {
-              const ctx = document.getElementById('trendChart');
-              new Chart(ctx, {
-                type: 'line',
-                data: {
-                  labels: <?= json_encode(array_map(fn($r)=>date('d M', strtotime($r['submitted_at'])), $chartRows)) ?>,
-                  datasets: [{
-                    label: 'Score %',
-                    data: <?= json_encode(array_map(fn($r)=>$r['total_marks']>0 ? round($r['score']*100/$r['total_marks'],1) : 0, $chartRows)) ?>,
-                    fill: true, tension: .35,
-                    borderColor: '#4f46e5',
-                    backgroundColor: 'rgba(79,70,229,.12)',
-                    pointBackgroundColor: '#4f46e5',
-                  }]
-                },
-                options: {
-                  plugins: { legend: { display: false } },
-                  scales: { y: { beginAtZero: true, max: 100, ticks: { callback: v=>v+'%' } } }
-                }
-              });
-            });
-          </script>
-        <?php endif; ?>
-      </div>
+      <?php else: ?>
+        <div class="vstack gap-3 anim-stagger">
+          <?php foreach ($examCards as $card):
+            $q = $card['quiz'];
+            $acc = $card['access'];
+            $elig = $card['elig'];
+            $inProg = $card['in_prog'];
+            $latest = $card['latest'];
+          ?>
+            <div class="card p-4 anim-fade-up">
+              <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-2">
+                <div>
+                  <span class="dypp-tag mb-1"><?= e($q['course_code'] ?: ($q['tag'] ?: 'Exam')) ?></span>
+                  <h5 class="fw-bold mb-1"><?= e($q['title']) ?></h5>
+                  <div class="small text-muted">
+                    <?= (int) $q['qcount'] ?> Questions
+                    &middot; Duration:
+                    <?php if (!empty($q['duration_minutes'])): ?>
+                      <strong><?= (int) $q['duration_minutes'] ?> minutes</strong>
+                    <?php else: ?>
+                      <strong class="text-warning">To be configured</strong>
+                    <?php endif; ?>
+                  </div>
+                </div>
+                <div>
+                  <?php if ($inProg): ?>
+                    <span class="badge bg-warning text-dark">In Progress</span>
+                  <?php elseif ($acc['allowed'] && $elig['allowed']): ?>
+                    <span class="badge bg-success">Ready</span>
+                  <?php elseif ($latest && !$elig['allowed']): ?>
+                    <span class="badge bg-secondary">Submitted</span>
+                  <?php else: ?>
+                    <span class="badge bg-light text-dark border">Unavailable</span>
+                  <?php endif; ?>
+                </div>
+              </div>
+
+              <?php if (!empty($acc['batch'])): ?>
+                <div class="small bg-soft rounded p-2 px-3 mb-3">
+                  <i class="bi bi-people text-maroon me-1"></i>
+                  Batch: <strong><?= e($acc['batch']['name']) ?></strong>
+                  <?php if (!empty($acc['batch']['lab_name'])): ?> (<?= e($acc['batch']['lab_name']) ?>)<?php endif; ?>
+                  &middot; Window: <?= e(date('d M Y, H:i', strtotime($acc['batch']['starts_at']))) ?> – <?= e(date('H:i', strtotime($acc['batch']['ends_at']))) ?>
+                </div>
+              <?php endif; ?>
+
+              <?php if ($inProg): ?>
+                <a href="<?= e(base_url('take-exam.php?quiz=' . (int) $q['id'])) ?>" class="btn btn-primary">
+                  <i class="bi bi-play-fill me-1"></i> Resume Examination
+                </a>
+              <?php elseif ($acc['allowed'] && $elig['allowed']): ?>
+                <a href="<?= e(base_url('exam-instructions.php?quiz=' . (int) $q['id'])) ?>" class="btn btn-primary">
+                  <i class="bi bi-arrow-right-circle me-1"></i> View Instructions &amp; Start
+                </a>
+              <?php elseif ($latest): ?>
+                <div class="d-flex flex-wrap align-items-center gap-2">
+                  <a href="<?= e(base_url('result.php?id=' . (int) $latest['id'])) ?>" class="btn btn-outline-primary btn-sm">
+                    <i class="bi bi-clipboard-check me-1"></i> View Final Score
+                  </a>
+                  <?php if (!empty($elig['reason'])): ?>
+                    <span class="small text-muted"><?= e($elig['reason']) ?></span>
+                  <?php endif; ?>
+                </div>
+              <?php else: ?>
+                <div class="small text-muted"><i class="bi bi-info-circle me-1"></i><?= e($acc['reason'] ?: $elig['reason']) ?></div>
+              <?php endif; ?>
+            </div>
+          <?php endforeach; ?>
+        </div>
+      <?php endif; ?>
     </div>
 
     <div class="col-lg-4">
-      <div class="card p-4 h-100">
-        <h5 class="mb-3"><i class="bi bi-clock-history"></i> Recent attempts</h5>
-        <?php if (!$recentAttempts): ?>
-          <p class="text-muted mb-0">No attempts yet.</p>
-        <?php else: ?>
-          <div class="vstack gap-2">
-            <?php foreach ($recentAttempts as $a):
-              $pct = $a['total_marks'] > 0 ? round($a['score'] * 100 / $a['total_marks'], 1) : 0;
-            ?>
-              <a href="<?= e(base_url('result.php?id=' . (int) $a['id'])) ?>" class="d-flex justify-content-between align-items-center text-decoration-none p-2 rounded bg-soft">
-                <div>
-                  <div class="fw-semibold text-body"><?= e($a['quiz_title']) ?></div>
-                  <small class="text-muted"><?= e(date('d M, H:i', strtotime($a['submitted_at']))) ?></small>
-                </div>
-                <span class="badge bg-<?= $pct >= 70 ? 'success' : ($pct >= 50 ? 'warning' : 'danger') ?>"><?= $pct ?>%</span>
-              </a>
-            <?php endforeach; ?>
-          </div>
-        <?php endif; ?>
+      <div class="card p-4 anim-fade-up">
+        <h6 class="fw-bold mb-3"><i class="bi bi-info-circle text-maroon me-1"></i> Examination Instructions</h6>
+        <ul class="small text-muted vstack gap-2 ps-3 mb-0">
+          <li>Ensure your roll number matches your hall ticket before starting.</li>
+          <li>Each student receives the same fixed questions in an independently shuffled order.</li>
+          <li>Answers are saved automatically as you navigate through questions.</li>
+          <li>The examination timer is server-controlled and continues across refreshes.</li>
+          <li>Switching tabs, exiting fullscreen, or losing focus is logged for review.</li>
+          <li>After submission, only your final score is displayed.</li>
+          <li>Always click <strong>Sign out</strong> when leaving a shared laboratory computer.</li>
+        </ul>
       </div>
     </div>
-  </div>
-
-  <div class="card p-4 mt-4">
-    <div class="d-flex justify-content-between align-items-center mb-3">
-      <h5 class="mb-0"><i class="bi bi-collection"></i> Available exams</h5>
-      <span class="text-muted small"><?= (int) $quizCount ?> published</span>
-    </div>
-    <a href="<?= e(base_url('exams.php')) ?>" class="btn btn-outline-primary">See all exams &rarr;</a>
   </div>
 </div>
 <?php include __DIR__ . '/includes/footer.php'; ?>

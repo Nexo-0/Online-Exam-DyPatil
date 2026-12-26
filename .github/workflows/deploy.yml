@@ -1,0 +1,115 @@
+name: Deploy Online Exam System to AWS
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_release:
+        description: 'Type DEPLOY to confirm approved production release'
+        required: true
+        type: string
+  push:
+    branches:
+      - production
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: PHP Syntax & Security Sanity Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo, pdo_mysql, mbstring, json, openssl, fileinfo
+          coverage: none
+
+      - name: Lint all PHP files
+        run: |
+          set -e
+          find . -type f -name '*.php' -not -path './.git/*' -print0 | xargs -0 -n1 php -l
+
+      - name: Validate no tracked secrets or local dumps
+        run: |
+          set -e
+          ! git ls-files | grep -E '(config/config\.local\.php|config/\.hmac\.key|^\.env$|\.sql\.gz$|\.pem$|\.key$)'
+          test -f config/config.local.example.php
+          test -f .env.example
+          test -f health.php
+          test -f database/migrations/migrate.php
+
+      - name: Validate migration runner syntax and presence
+        run: |
+          php -l database/migrations/migrate.php
+          ls -1 database/migrations/*.sql
+
+  deploy:
+    name: Deploy to AWS EC2 (Manual Approval Required)
+    needs: validate
+    if: github.event_name == 'push' || github.event.inputs.confirm_release == 'DEPLOY'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare SSH key
+        env:
+          AWS_SSH_PRIVATE_KEY: ${{ secrets.AWS_SSH_PRIVATE_KEY }}
+          AWS_HOST: ${{ secrets.AWS_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$AWS_SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$AWS_HOST" >> ~/.ssh/known_hosts
+
+      - name: Sync application files (excluding secrets, uploads, dumps, and installer)
+        env:
+          AWS_USER: ${{ secrets.AWS_USER }}
+          AWS_HOST: ${{ secrets.AWS_HOST }}
+          AWS_APP_PATH: ${{ secrets.AWS_APP_PATH }}
+        run: |
+          rsync -az --delete \
+            --exclude '.git/' \
+            --exclude '.github/' \
+            --exclude 'config/config.local.php' \
+            --exclude 'config/.hmac.key' \
+            --exclude '.env' \
+            --exclude 'uploads/' \
+            --exclude '*.csv' \
+            --exclude 'install.php' \
+            --exclude 'emigrationsmigrate.php' \
+            --exclude 'backups/' \
+            -e "ssh -i ~/.ssh/deploy_key" \
+            ./ "${AWS_USER}@${AWS_HOST}:${AWS_APP_PATH}/"
+
+      - name: Run safe tracked migrations, reload services, and check health
+        env:
+          AWS_USER: ${{ secrets.AWS_USER }}
+          AWS_HOST: ${{ secrets.AWS_HOST }}
+          AWS_APP_PATH: ${{ secrets.AWS_APP_PATH }}
+          PROD_HEALTH_URL: ${{ secrets.PROD_HEALTH_URL }}
+        run: |
+          ssh -i ~/.ssh/deploy_key "${AWS_USER}@${AWS_HOST}" bash -se <<EOF
+            set -e
+            cd "${AWS_APP_PATH}"
+            php database/migrations/migrate.php
+            sudo systemctl reload apache2 || sudo systemctl reload httpd || true
+          EOF
+          sleep 3
+          curl -fsS --max-time 10 "${PROD_HEALTH_URL}" | grep -q '"ok":true'
+          echo "Production health check PASSED."
+
+      - name: Clean up SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
