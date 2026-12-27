@@ -131,7 +131,7 @@ jobs:
             test -f .env
             docker compose -p oes_staging build app migrate
             docker compose -p oes_staging up -d db
-            docker compose -p oes_staging --profile ops run --rm migrate php database/migrations/migrate.php
+            docker compose -p oes_staging --profile ops run --rm migrate php cli/init-fresh-db.php
             docker compose -p oes_staging up -d --no-deps app
           EOF
           for i in 1 2 3 4 5 6; do
