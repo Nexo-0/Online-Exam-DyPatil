@@ -5,7 +5,7 @@ Options -Indexes
 ServerSignature Off
 
 # Block direct HTTP access to sensitive files and extensions
-<FilesMatch "(^\.env|\.(sql|sqlite|db|csv|bak|old|log|env|local|lock|ini|md|yml|yaml|git.*|sh|bat|ps1)$)">
+<FilesMatch "(^Dockerfile$|^\.dockerignore$|^\.env|\.(sql|sqlite|db|csv|bak|old|log|env|local|lock|ini|md|yml|yaml|git.*|sh|bat|ps1)$)">
   <IfModule mod_authz_core.c>
     Require all denied
   </IfModule>
@@ -18,11 +18,12 @@ ServerSignature Off
 # Protect internal directories even if mod_rewrite is enabled
 <IfModule mod_rewrite.c>
   RewriteEngine On
-  RewriteRule ^(config|database|includes|cli|\.git)(/|$) - [F,L,NC]
+  RewriteRule ^(config|database|includes|cli|docker|\.git)(/|$) - [F,L,NC]
 </IfModule>
 
-# Recommended HTTP security headers
+# Recommended HTTP security headers (unset PHP copy first to avoid nosniff,nosniff on Apache)
 <IfModule mod_headers.c>
+  Header unset X-Content-Type-Options
   Header always set X-Content-Type-Options "nosniff"
   Header always set X-Frame-Options "SAMEORIGIN"
   Header always set Referrer-Policy "strict-origin-when-cross-origin"

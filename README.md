@@ -54,9 +54,13 @@ Full walkthrough: [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
 ---
 
-## AWS EC2 Deployment Overview
+## AWS EC2 Deployment Overview (Docker Compose)
 
-Designed for a **single AWS EC2 instance** (Ubuntu 22.04/24.04 or Amazon Linux 2023) with Apache/Nginx, PHP 8.2, MariaDB/MySQL, and HTTPS. Automated validation and deployment run via `.github/workflows/deploy.yml` (manual confirmation `DEPLOY` or approved push to `production`). `install.php` is excluded from automated CI/CD rsync deploys after initial setup.
+Designed for a **single AWS EC2 instance** using **Docker Compose** (`mariadb:11.4.4` internal-only + `php:8.2.27-apache-bookworm` + opt-in `ops` migration profile) with **separated runtime and migration DB accounts**.
+
+- Pushes/PRs to `main` and `production` run **validation only** — they never auto-deploy.
+- Production deployments require manual `workflow_dispatch` (`confirm_release = DEPLOY`) plus GitHub `production` environment reviewer approval.
+- `install.php` is excluded from production container images via `.dockerignore`.
 
 Full runbook: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
@@ -64,13 +68,21 @@ Full runbook: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Database Migrations
 
-Apply any pending tracked migrations safely from the command line:
+Apply or verify tracked migrations safely from the command line using the dedicated migration account:
 
 ```bash
 php database/migrations/migrate.php
+php database/migrations/migrate.php --verify-only
 ```
 
-Applied filenames are recorded in `schema_migrations`, so one-time data migrations never re-execute on future deployments. See [docs/DATABASE.md](docs/DATABASE.md).
+With Docker Compose:
+
+```bash
+docker compose --profile ops run --rm migrate php cli/init-fresh-db.php
+docker compose --profile ops run --rm migrate php database/migrations/migrate.php
+```
+
+Migrations use a quote-aware SQL parser (`includes/sql_runner.php`), strict numeric MySQL/MariaDB error-code handling, fail-fast execution, post-migration verification, and SHA-256 checksum tracking in `schema_migrations`. See [docs/DATABASE.md](docs/DATABASE.md).
 
 ---
 

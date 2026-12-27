@@ -18,6 +18,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/functions.php';
 require_once __DIR__ . '/includes/qrcode.php';
+require_once __DIR__ . '/includes/sql_runner.php';
 
 send_no_cache_headers();
 start_session();
@@ -56,20 +57,25 @@ function installer_write_lock(int $migrationCount): void
 
 function installer_connect_db(): PDO
 {
-    $dsn = sprintf('mysql:host=%s;port=%d;dbname=%s;charset=%s', DB_HOST, DB_PORT, DB_NAME, DB_CHARSET);
-    return new PDO($dsn, DB_USER, DB_PASS, [
-        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
-        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-        PDO::ATTR_EMULATE_PREPARES   => false,
-        PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES " . DB_CHARSET . " COLLATE utf8mb4_unicode_ci, sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'",
-    ]);
+    // Prefer dedicated migration/install DDL account when configured.
+    return migration_db(false);
 }
 
-function installer_split_sql(string $sql): array
+function installer_runtime_has_ddl(PDO $runtimePdo): ?bool
 {
-    $sql = preg_replace('/^\s*--.*$/m', '', $sql) ?? '';
-    $sql = preg_replace('/\/\*.*?\*\//s', '', $sql) ?? $sql;
-    return array_values(array_filter(array_map('trim', explode(';', $sql)), static fn(string $s): bool => $s !== ''));
+    // Best-effort read-only check against SHOW GRANTS for current runtime user.
+    try {
+        $grants = $runtimePdo->query('SHOW GRANTS FOR CURRENT_USER()')->fetchAll(PDO::FETCH_COLUMN);
+        foreach ($grants as $g) {
+            $u = strtoupper((string) $g);
+            if (preg_match('/\b(ALL\s+PRIVILEGES|CREATE|ALTER|DROP)\b/', $u)) {
+                return true;
+            }
+        }
+        return false;
+    } catch (Throwable $e) {
+        return null;
+    }
 }
 
 function installer_apply_base_schema(PDO $pdo, string $schemaPath): void
@@ -84,7 +90,7 @@ function installer_apply_base_schema(PDO $pdo, string $schemaPath): void
         $raw = substr($raw, 0, $cut);
     }
 
-    foreach (installer_split_sql($raw) as $stmt) {
+    foreach (sql_split_statements($raw) as $stmt) {
         if (preg_match('/^(CREATE\s+DATABASE|USE|DROP\s+TABLE)\b/i', $stmt)) {
             continue;
         }
@@ -95,17 +101,12 @@ function installer_apply_base_schema(PDO $pdo, string $schemaPath): void
 
 function installer_apply_migrations(PDO $pdo, array $files): int
 {
-    $pdo->exec('
-        CREATE TABLE IF NOT EXISTS `schema_migrations` (
-          `filename`   VARCHAR(120) NOT NULL,
-          `applied_at` TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-          PRIMARY KEY (`filename`)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    ');
+    sql_ensure_migrations_table($pdo);
 
     $applied = array_flip($pdo->query('SELECT filename FROM schema_migrations')->fetchAll(PDO::FETCH_COLUMN));
-    $recStmt = $pdo->prepare('INSERT IGNORE INTO schema_migrations (filename) VALUES (?)');
-    $executed = 0;
+    $recStmt = $pdo->prepare(
+        'INSERT INTO schema_migrations (filename, checksum) VALUES (?, ?) ON DUPLICATE KEY UPDATE checksum = COALESCE(checksum, VALUES(checksum))'
+    );
 
     foreach ($files as $sqlFile) {
         $name = basename($sqlFile);
@@ -119,24 +120,19 @@ function installer_apply_migrations(PDO $pdo, array $files): int
         if ($sql === false) {
             throw new RuntimeException("Unable to read migration file: {$name}");
         }
-        foreach (installer_split_sql($sql) as $stmt) {
+        $checksum = sql_file_checksum($sqlFile);
+        foreach (sql_split_statements($sql) as $stmt) {
             try {
                 $pdo->exec($stmt);
-            } catch (Throwable $e) {
-                $msg = $e->getMessage();
-                if (str_contains($msg, 'Duplicate key name')
-                    || str_contains($msg, 'already exists')
-                    || str_contains($msg, 'Duplicate foreign key')
-                    || str_contains($msg, 'Duplicate key on write or update')
-                    || str_contains($msg, 'errno: 121')
-                    || str_contains($msg, 'CONSTRAINT `fk_')) {
+            } catch (PDOException $e) {
+                if (sql_is_idempotent_ddl_error($e, $stmt)) {
                     continue;
                 }
                 throw new RuntimeException("Migration {$name} failed.");
             }
         }
-        $recStmt->execute([$name]);
-        $executed++;
+        sql_verify_migration_outcome($pdo, $name);
+        $recStmt->execute([$name, $checksum]);
     }
     return (int) $pdo->query('SELECT COUNT(*) FROM schema_migrations')->fetchColumn();
 }
@@ -196,7 +192,23 @@ if (is_file(INSTALL_LOCK_FILE)) {
         try {
             $pdo = installer_connect_db();
             $dbReady = true;
-            $checks[] = ['label' => 'Database connectivity', 'ok' => true];
+            $checks[] = ['label' => 'Database connectivity (migration/install account)', 'ok' => true];
+            if (DB_MIGRATION_USER !== '' && DB_MIGRATION_USER !== DB_USER) {
+                $checks[] = ['label' => 'Separate migration vs runtime DB accounts', 'ok' => true];
+                try {
+                    $rtPdo = new PDO(sprintf('mysql:host=%s;port=%d;dbname=%s;charset=%s', DB_HOST, DB_PORT, DB_NAME, DB_CHARSET), DB_USER, DB_PASS, [
+                        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                    ]);
+                    $hasDdl = installer_runtime_has_ddl($rtPdo);
+                    if ($hasDdl === false) {
+                        $checks[] = ['label' => 'Runtime DB account has NO DDL privileges', 'ok' => true];
+                    } elseif ($hasDdl === true) {
+                        $checks[] = ['label' => 'Runtime DB account should NOT have DDL privileges', 'ok' => false];
+                    }
+                } catch (Throwable $e) {
+                    $checks[] = ['label' => 'Runtime DB account connectivity check skipped', 'ok' => true];
+                }
+            }
 
             $tableCount = (int) $pdo->query(
                 "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()"
@@ -328,17 +340,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($state, ['fresh', 'incompl
                 $errors[] = 'Could not finalize MFA setup and lock the installer. Check config/ directory permissions.';
             }
         }
-    } elseif ($action === 'skip_mfa_lock' && $state === 'mfa_step' && !empty($_SESSION['_installer_mfa'])) {
-        $sess = $_SESSION['_installer_mfa'];
-        try {
-            installer_write_lock((int) $sess['migrations']);
-            $lockWritten = true;
-            unset($_SESSION['_installer_mfa']);
-            $state = 'complete';
-        } catch (Throwable $e) {
-            error_log('install.php lock failed: ' . $e->getMessage());
-            $errors[] = 'Could not write config/.installed.lock. Ensure config/ is writable, then delete install.php manually.';
-        }
     }
 }
 
@@ -412,19 +413,15 @@ include __DIR__ . '/includes/header.php';
               </div>
             </div>
           </div>
-          <form method="post" autocomplete="off" class="mb-3">
+          <form method="post" autocomplete="off">
             <?= csrf_field() ?>
             <input type="hidden" name="action" value="verify_mfa">
-            <label class="form-label fw-semibold" for="totp_code">6-Digit Authenticator Code</label>
+            <label class="form-label fw-semibold" for="totp_code">6-Digit Authenticator Code (mandatory to lock installer)</label>
             <div class="input-group">
               <input class="form-control tabular-nums" id="totp_code" name="totp_code" inputmode="numeric" maxlength="6" placeholder="123456" required>
               <button class="btn btn-primary" type="submit">Verify MFA &amp; Lock Installer</button>
             </div>
-          </form>
-          <form method="post">
-            <?= csrf_field() ?>
-            <input type="hidden" name="action" value="skip_mfa_lock">
-            <button class="btn btn-outline-secondary btn-sm" type="submit">Lock Installer Now (Enroll MFA After Sign-In)</button>
+            <div class="form-text">MFA verification is required before completing installation. Save the 8 recovery codes offline first.</div>
           </form>
 
         <?php else: ?>

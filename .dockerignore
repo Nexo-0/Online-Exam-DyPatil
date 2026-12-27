@@ -1,0 +1,38 @@
+# Version control & CI
+.git/
+.github/
+.gitignore
+
+# Secrets, local overrides & install markers
+.env
+.env.*
+config/config.local.php
+config/.hmac.key
+config/.installed.lock
+*.pem
+*.key
+
+# Web installer must NEVER ship in production container images
+install.php
+
+# Real question banks, database backups & runtime uploads
+*.csv
+*.sql.gz
+*.sql.bak
+backups/
+uploads/*
+!uploads/.gitkeep
+
+# Deployment tooling (keep only the two config files copied by Dockerfile, then removed from web root)
+docker/*
+!docker/php-prod.ini
+!docker/apache-vhost.conf
+
+# Docs, screenshots & dev artifacts
+docs/
+*.md
+*.log
+assets/img/screenshots/
+scratch/
+.vscode/
+.idea/

@@ -44,6 +44,40 @@ function db(): PDO
 }
 
 /**
+ * Privileged DDL database connection for CLI migrations, installer, and reset utility ONLY.
+ * Runtime web pages must always use db() (SELECT, INSERT, UPDATE, DELETE only).
+ */
+function migration_db(bool $requireSeparateCreds = false): PDO
+{
+    $user = DB_MIGRATION_USER;
+    $pass = DB_MIGRATION_PASS;
+
+    if ($user === '') {
+        if ($requireSeparateCreds) {
+            throw new RuntimeException('Migration DB credentials (OES_DB_MIGRATION_USER / DB_MIGRATION_USER) are not configured.');
+        }
+        // Local single-user dev fallback (e.g. XAMPP root) when separate migration user is unset.
+        $user = DB_USER;
+        $pass = DB_PASS;
+    }
+
+    $dsn = sprintf(
+        'mysql:host=%s;port=%d;dbname=%s;charset=%s',
+        DB_HOST,
+        DB_PORT,
+        DB_NAME,
+        DB_CHARSET
+    );
+
+    return new PDO($dsn, $user, $pass, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+        PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES " . DB_CHARSET . " COLLATE utf8mb4_unicode_ci, sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'",
+    ]);
+}
+
+/**
  * Checks whether a table exists in the active database (cached per request).
  */
 function db_has_table(string $table): bool

@@ -1,0 +1,98 @@
+# DY Patil Polytechnic, Ambi — Single-EC2 Docker Compose Stack
+# Developed by Kunal Petare
+#
+# Services:
+#   - db:      MariaDB 11.4 (internal network ONLY; port 3306 NEVER exposed publicly)
+#   - app:     PHP 8.2 + Apache (runtime DB account ONLY: SELECT/INSERT/UPDATE/DELETE)
+#   - migrate: Opt-in CLI profile (`--profile ops`) holding migration DDL credentials
+#
+# Usage:
+#   cp .env.example .env && chmod 600 .env   # fill in strong random secrets
+#   docker compose up -d db app
+#   docker compose --profile ops run --rm migrate php database/migrations/migrate.php
+
+services:
+  db:
+    image: mariadb:11.4.4
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: ${OES_DB_NAME:?Set OES_DB_NAME in .env}
+      MARIADB_ROOT_PASSWORD: ${OES_DB_ROOT_PASS:?Set OES_DB_ROOT_PASS in .env}
+      OES_DB_USER: ${OES_DB_USER:?Set OES_DB_USER in .env}
+      OES_DB_PASS: ${OES_DB_PASS:?Set OES_DB_PASS in .env}
+      OES_DB_MIGRATION_USER: ${OES_DB_MIGRATION_USER:?Set OES_DB_MIGRATION_USER in .env}
+      OES_DB_MIGRATION_PASS: ${OES_DB_MIGRATION_PASS:?Set OES_DB_MIGRATION_PASS in .env}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+      - ./docker/db-init/01-init-users.sh:/docker-entrypoint-initdb.d/01-init-users.sh:ro
+    networks:
+      - oes_internal
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      # Bind strictly to localhost; terminate TLS in host Nginx/Caddy or AWS ALB.
+      - "127.0.0.1:${APP_PORT:-8080}:80"
+    environment:
+      OES_DB_HOST: db
+      OES_DB_PORT: "3306"
+      OES_DB_NAME: ${OES_DB_NAME:?Set OES_DB_NAME in .env}
+      OES_DB_USER: ${OES_DB_USER:?Set OES_DB_USER in .env}
+      OES_DB_PASS: ${OES_DB_PASS:?Set OES_DB_PASS in .env}
+      OES_APP_DEBUG: ${OES_APP_DEBUG:-false}
+      OES_FORCE_HTTPS: ${OES_FORCE_HTTPS:-true}
+      OES_TRUST_PROXY: ${OES_TRUST_PROXY:-true}
+      OES_SUPERADMIN_EMAIL: ${OES_SUPERADMIN_EMAIL:-}
+      OES_HMAC_SECRET: ${OES_HMAC_SECRET:?Set OES_HMAC_SECRET in .env}
+    volumes:
+      - uploads_data:/var/www/html/uploads
+    networks:
+      - oes_internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1/health.php | grep -q '\"ok\":true' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["ops"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      OES_DB_HOST: db
+      OES_DB_PORT: "3306"
+      OES_DB_NAME: ${OES_DB_NAME:?Set OES_DB_NAME in .env}
+      OES_DB_USER: ${OES_DB_USER:?Set OES_DB_USER in .env}
+      OES_DB_PASS: ${OES_DB_PASS:?Set OES_DB_PASS in .env}
+      OES_DB_MIGRATION_USER: ${OES_DB_MIGRATION_USER:?Set OES_DB_MIGRATION_USER in .env}
+      OES_DB_MIGRATION_PASS: ${OES_DB_MIGRATION_PASS:?Set OES_DB_MIGRATION_PASS in .env}
+      OES_HMAC_SECRET: ${OES_HMAC_SECRET:?Set OES_HMAC_SECRET in .env}
+    networks:
+      - oes_internal
+    command: ["php", "database/migrations/migrate.php"]
+
+volumes:
+  mariadb_data:
+  uploads_data:
+
+networks:
+  oes_internal:
+    driver: bridge

@@ -1,184 +1,162 @@
-# AWS EC2 Deployment Guide
+# AWS EC2 Deployment Guide (Single-Instance Docker Compose)
 
 **DY Patil Polytechnic, Ambi — Online Examination System**  
 **Developed by Kunal Petare**
 
-This guide targets a **single AWS EC2 instance** (no Kubernetes, Redis, or multi-node cluster required).
+This guide deploys the application on **one AWS EC2 instance** using **Docker Compose** (PHP 8.2 + Apache + persistent MariaDB 11.4). No Kubernetes, Redis, or multi-node infrastructure is required.
 
 ---
 
-## 1. Prerequisites
+## 1. Architecture Overview
 
-- AWS EC2 instance running **Ubuntu 22.04/24.04 LTS** or **Amazon Linux 2023** (recommended: `t3.small` or higher for 70–80 concurrent students).
+| Service | Image | Exposure | DB Account | Purpose |
+|---|---|---|---|---|
+| `db` | `mariadb:11.4.4` | Internal bridge network only (**port `3306` never published**) | Root (bootstrap only) | Persistent `mariadb_data` volume |
+| `app` | Built from `Dockerfile` (`php:8.2.27-apache-bookworm`) | `127.0.0.1:8080 -> 80` (behind host Nginx/Caddy TLS proxy) | Runtime (`SELECT, INSERT, UPDATE, DELETE` only) | Web application (`install.php` excluded via `.dockerignore`) |
+| `migrate` (`ops` profile) | Built from `Dockerfile` | None (one-off CLI container) | Migration DDL account | Schema bootstrap, `migrate.php`, and CLI admin tools |
+
+---
+
+## 2. EC2 Prerequisites
+
+- **Ubuntu 22.04/24.04 LTS** or **Amazon Linux 2023** (`t3.small` or larger recommended for 70–80 concurrent students).
 - Security Group inbound rules:
-  - `80/tcp` (HTTP — redirect to HTTPS)
+  - `80/tcp` (HTTP → redirect to HTTPS)
   - `443/tcp` (HTTPS)
-  - `22/tcp` (SSH — restricted to administrator/deploy IP)
-  - **Never** expose `3306/tcp` publicly.
-- Domain name pointed at the EC2 public IP (or Elastic IP) for TLS certificates.
+  - `22/tcp` (SSH — restricted to administrator / deploy IP)
+  - **Never** expose `3306/tcp` or `8080/tcp`.
+- Install Docker Engine + Compose plugin + Nginx + Certbot on the host.
+- Dedicated deploy SSH user with minimal permissions (scoped to the app directory and Docker Compose).
 
 ---
 
-## 2. Install PHP, Extensions, Database & Web Server
+## 3. Environment & Separated Database Accounts
 
-### Ubuntu 22.04 / 24.04 LTS (Apache + MariaDB)
+Copy `.env.example` to `/opt/online-exam/.env` (`chmod 600 .env`) and fill in unique strong random secrets (never commit `.env`):
+
+| Variable | Purpose |
+|---|---|
+| `OES_DB_NAME` | Target database name (e.g. `online_exam_system`) |
+| `OES_DB_ROOT_PASS` | MariaDB root password (used only by `db` bootstrap & backups) |
+| `OES_DB_USER` / `OES_DB_PASS` | **Runtime** account (`SELECT, INSERT, UPDATE, DELETE` ONLY) |
+| `OES_DB_MIGRATION_USER` / `OES_DB_MIGRATION_PASS` | **Migration/CLI** account (DDL + DML on `OES_DB_NAME` ONLY) |
+| `OES_APP_DEBUG` | Always `false` in production |
+| `OES_FORCE_HTTPS` | `true` in production |
+| `OES_TRUST_PROXY` | `true` behind host Nginx / Caddy / ALB TLS terminator |
+| `OES_HMAC_SECRET` | 64-hex secret: `php -r "echo bin2hex(random_bytes(32));"` |
+| `OES_SUPERADMIN_EMAIL` | Optional strict allow-list email pin |
+
+On fresh `mariadb_data` initialization, `docker/db-init/01-init-users.sh` automatically creates both separated users with strict least-privilege grants.
+
+---
+
+## 4. First-Time Fresh Deployment (Docker Compose)
 
 ```bash
-sudo apt update
-sudo apt install -y apache2 mariadb-server php8.2 php8.2-mysql php8.2-mbstring php8.2-xml php8.2-curl php8.2-zip openssl certbot python3-certbot-apache rsync
-sudo a2enmod rewrite headers ssl
-sudo systemctl enable --now apache2 mariadb
+cd /opt/online-exam
+
+# 1. Start MariaDB (creates separated runtime & migration accounts automatically)
+docker compose up -d db
+
+# 2. Build app & ops images (install.php is excluded from container image)
+docker compose build app migrate
+
+# 3. Bootstrap clean base schema (zero sample quizzes) + apply & verify Migrations 001..010
+docker compose --profile ops run --rm migrate php cli/init-fresh-db.php
+
+# 4. Provision the single initial Super Admin with mandatory TOTP MFA + recovery codes
+docker compose --profile ops run --rm migrate php cli/create-superadmin.php "Full Name" "admin@example.edu"
+
+# 5. Start the web application container
+docker compose up -d app
 ```
 
-*(Amazon Linux 2023 equivalent: `sudo dnf install -y httpd mariadb105-server php8.2 php8.2-mysqlnd php8.2-mbstring php8.2-xml openssl rsync`.)*
+*(Non-Docker bare-metal Apache installs may still use `install.php` once for browser-based setup with mandatory MFA verification and `config/.installed.lock`, then immediately delete `install.php` from the public web root.)*
 
 ---
 
-## 3. Create Database & Least-Privilege User
+## 5. Host Reverse Proxy & HTTPS (Nginx + Certbot)
 
-```bash
-sudo mysql_secure_installation
-sudo mysql -u root -p
+Proxy `443` → `http://127.0.0.1:8080` and pass `X-Forwarded-Proto $scheme` so `APP_TRUST_PROXY=true` detects HTTPS correctly:
+
+```nginx
+server {
+    server_name exam.example.edu;
+
+    location ~ ^/(config|database|includes|cli|\.git)(/|$) { deny all; }
+    location ~ (^\.env|\.(sql|csv|log|env|local|lock|md|yml|yaml|bak|old|sh|bat|ps1)$) { deny all; }
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
 ```
 
-```sql
-CREATE DATABASE online_exam_system
-  DEFAULT CHARACTER SET utf8mb4
-  COLLATE utf8mb4_unicode_ci;
-
-CREATE USER 'dypp_app_user'@'127.0.0.1' IDENTIFIED BY 'REPLACE_WITH_STRONG_PASSWORD';
-GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES
-  ON online_exam_system.* TO 'dypp_app_user'@'127.0.0.1';
-FLUSH PRIVILEGES;
-```
-
-*(If running `cli/reset-fresh-db.php` or future migrations requiring additional DDL privileges, verify the user has the grants above.)*
+Issue TLS certificate: `sudo certbot --nginx -d exam.example.edu`.
 
 ---
 
-## 4. Configure Application & Environment
-
-Deploy the application code to `/var/www/online-exam` and create `/var/www/online-exam/config/config.local.php`:
-
-```php
-<?php
-declare(strict_types=1);
-
-define('DB_HOST', '127.0.0.1');
-define('DB_PORT', 3306);
-define('DB_NAME', 'online_exam_system');
-define('DB_USER', 'dypp_app_user');
-define('DB_PASS', 'REPLACE_WITH_STRONG_PASSWORD');
-
-define('APP_DEBUG', false);
-define('APP_FORCE_HTTPS', true);
-define('SUPERADMIN_EMAIL', 'your-superadmin@example.edu');
-define('APP_HMAC_SECRET', 'REPLACE_WITH_64_HEX_RANDOM_SECRET');
-```
-
-Alternatively, supply `OES_DB_HOST`, `OES_DB_PORT`, `OES_DB_NAME`, `OES_DB_USER`, `OES_DB_PASS`, `OES_SUPERADMIN_EMAIL`, and `OES_HMAC_SECRET` as web-server / systemd environment variables (see `.env.example`).
-
----
-
-## 5. Web Server Configuration
-
-### Apache VirtualHost
-
-Ensure `AllowOverride All` is enabled for `/var/www/online-exam` so `.htaccess` protections apply:
-
-```apache
-<VirtualHost *:80>
-    ServerName exam.example.edu
-    DocumentRoot /var/www/online-exam
-
-    <Directory /var/www/online-exam>
-        AllowOverride All
-        Require all granted
-    </Directory>
-
-    ErrorLog ${APACHE_LOG_DIR}/online-exam-error.log
-    CustomLog ${APACHE_LOG_DIR}/online-exam-access.log combined
-</VirtualHost>
-```
-
-Enable HTTPS with Certbot:
-
-```bash
-sudo certbot --apache -d exam.example.edu
-```
-
-*(If using **Nginx + PHP-FPM** instead of Apache, `.htaccess` files are ignored — explicitly add `location ~ ^/(config|database|includes|cli|\.git)(/|$) { deny all; }` and `location ~ \.(sql|csv|log|env|local|md|yml|yaml|bak|old|sh|bat|ps1)$ { deny all; }` in your server block.)*
-
----
-
-## 6. File Permissions
-
-```bash
-sudo chown -R www-data:www-data /var/www/online-exam
-sudo find /var/www/online-exam -type d -exec chmod 750 {} \;
-sudo find /var/www/online-exam -type f -exec chmod 640 {} \;
-sudo chmod 600 /var/www/online-exam/config/config.local.php
-```
-
----
-
-## 7. Run `install.php` (First-Time EC2 Setup Only)
-
-1. Temporarily ensure `install.php` is present in `/var/www/online-exam/install.php` (it is intentionally excluded from automated CI/CD rsync).
-2. Visit `https://exam.example.edu/install.php`.
-3. Verify all readiness checks pass.
-4. Create the single initial **Super Admin** account (strong 12+ char password).
-5. Complete **Step 2 (TOTP MFA)** immediately and store the 8 one-time recovery codes offline.
-6. Confirm `config/.installed.lock` was created.
-7. **Immediately remove `install.php` from the server:**
-
-```bash
-sudo rm -f /var/www/online-exam/install.php
-```
-
-Verify that `https://exam.example.edu/install.php` returns `404` (or `403` if locked before removal).
-
----
-
-## 8. CI/CD Deployment (GitHub Actions)
+## 6. GitHub Actions Deployment & Required Approvals
 
 Workflow: `.github/workflows/deploy.yml`
 
-Required GitHub Secrets (`production` environment with reviewer approval recommended):
+- **Pushes and PRs to `main` or `production`:** Run **validation checks only** (PHP lint, JS syntax, `sql_runner.php` parse check, `docker compose config`, secret scan). **They never auto-deploy.**
+- **Production deployment:** Requires **both**:
+  1. Manual `workflow_dispatch` with `confirm_release = DEPLOY` and an approved `release_ref` (tag or commit SHA), **and**
+  2. GitHub Environment **Required Reviewers** enabled in **Settings → Environments → `production`**.
+
+Required GitHub Secrets:
 
 | Secret | Description |
 |---|---|
-| `AWS_HOST` | EC2 hostname or IP |
-| `AWS_USER` | SSH deploy user |
-| `AWS_SSH_PRIVATE_KEY` | Dedicated SSH private key |
-| `AWS_APP_PATH` | `/var/www/online-exam` |
+| `AWS_HOST` | EC2 hostname / IP |
+| `AWS_USER` | Dedicated SSH deploy user |
+| `AWS_SSH_PRIVATE_KEY` | Dedicated deploy SSH private key |
+| `AWS_SSH_KNOWN_HOSTS` | **Pinned** host key output from `ssh-keyscan -H <host>` (prevents TOFU MITM) |
+| `AWS_APP_PATH` | `/opt/online-exam` |
 | `PROD_HEALTH_URL` | `https://exam.example.edu/health.php` |
 
-The workflow validates PHP syntax, checks JS syntax (`node --check assets/js/app.js`), verifies no secrets/dumps are tracked, syncs code (excluding `config/config.local.php`, `config/.hmac.key`, `config/.installed.lock`, `.env`, `uploads/`, `*.csv`, `install.php`, `backups/`), runs `php database/migrations/migrate.php`, reloads Apache, and verifies `health.php`.
+Deployment order:
+1. `rsync` release files **without `--delete`** (never wipes persistent uploads, `.env`, or backups).
+2. `docker compose build app migrate`.
+3. `docker compose up -d db`.
+4. `docker compose --profile ops run --rm migrate php database/migrations/migrate.php` (fail-fast; stops deploy on any error).
+5. `docker compose up -d --no-deps app`.
+6. Retries `GET /health.php` up to 6 times expecting `{"ok":true}` — fails loudly if unhealthy.
 
 ---
 
-## 9. Post-Deployment Verification
+## 7. Post-Deployment Verification
 
-- `GET https://exam.example.edu/health.php` → `HTTP 200` with `{"ok":true,"status":"healthy"}`.
-- Direct HTTP requests to `/config/config.php`, `/database/schema.sql`, `/includes/db.php`, `/.env`, `/*.csv`, `/README.md`, `/docs/DATABASE.md` → `HTTP 403`.
-- Verify Student, Teacher Admin, and Super Admin sign-in flows and MFA challenge.
-- Verify `Teacher Admin` receives `HTTP 403` on `/superadmin/dashboard.php`.
+- `GET https://exam.example.edu/health.php` → `HTTP 200 {"ok":true,"status":"healthy"}`.
+- `GET https://exam.example.edu/install.php` → `HTTP 404` (excluded from image).
+- Direct requests to `/config/config.php`, `/database/schema.sql`, `/includes/db.php`, `/.env`, `/*.csv`, `/README.md` → `HTTP 403`.
+- Verify runtime DB user cannot run DDL (`SHOW GRANTS` shows `SELECT, INSERT, UPDATE, DELETE` only).
+- Verify Student, Teacher Admin, and Super Admin (with MFA) logins and `HTTP 403` for Teacher Admin on `/superadmin/*`.
 
 ---
 
-## 10. Backup & Rollback Instructions
+## 8. Backup, Restore & Rollback
 
-Before every release deployment, take an off-webroot database backup:
-
+### Off-Webroot Backup
 ```bash
-sudo mkdir -p /var/backups/online-exam
-sudo chmod 700 /var/backups/online-exam
-mysqldump --single-transaction --routines --triggers -u dypp_app_user -p online_exam_system \
-  > /var/backups/online-exam/pre_release_$(date +%Y%m%d_%H%M%S).sql
+sudo mkdir -p /var/backups/online-exam && sudo chmod 700 /var/backups/online-exam
+docker compose exec -T db mariadb-dump --single-transaction --routines --triggers \
+  -uroot -p"${OES_DB_ROOT_PASS}" "${OES_DB_NAME}" \
+  > "/var/backups/online-exam/backup_$(date +%Y%m%d_%H%M%S).sql"
 ```
 
-To roll back a failed release:
-1. Restore the previous Git tag / commit to `/var/www/online-exam`.
-2. If a schema change broke compatibility, restore the pre-release SQL dump cleanly.
-3. Reload Apache (`sudo systemctl reload apache2`) and verify `/health.php`.
+### Restore
+```bash
+docker compose exec -T db mariadb -uroot -p"${OES_DB_ROOT_PASS}" "${OES_DB_NAME}" \
+  < /var/backups/online-exam/backup_YYYYMMDD_HHMMSS.sql
+```
+
+### Rollback
+1. Re-run `workflow_dispatch` with the previous approved tag (e.g., `v1.0.0`) and `confirm_release = DEPLOY`.
+2. If a migration changed schema incompatibly, restore the pre-release SQL backup above.
+3. Verify `GET /health.php` returns `{"ok":true}`.

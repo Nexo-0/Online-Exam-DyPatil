@@ -25,9 +25,27 @@ if ($name === '' || !validate_email($email)) {
     exit(1);
 }
 
-fwrite(STDOUT, "Enter strong Super Admin password (min 10 chars, upper/lower/digit): ");
-$password = trim((string) fgets(STDIN));
-$pwErrors = validate_password_strength($password, 10);
+fwrite(STDOUT, "Enter strong Super Admin password (min 12 chars, upper/lower/digit/symbol): ");
+$password = '';
+$envPw = getenv('OES_SA_PASSWORD');
+if ($envPw !== false && $envPw !== '') {
+    $password = $envPw;
+    // Clear from environment immediately inside process
+    putenv('OES_SA_PASSWORD');
+    fwrite(STDOUT, "(read from environment)\n");
+} else {
+    $line = fgets(STDIN);
+    if ($line === false) {
+        fwrite(STDERR, "No password supplied via STDIN.\n");
+        exit(1);
+    }
+    $password = rtrim($line, "\r\n");
+    fwrite(STDOUT, "(read from STDIN)\n");
+}
+$pwErrors = validate_password_strength($password, 12);
+if (!preg_match('/[^A-Za-z0-9]/', $password)) {
+    $pwErrors[] = 'Password must include at least one special character.';
+}
 if ($pwErrors) {
     fwrite(STDERR, implode("\n", $pwErrors) . "\n");
     exit(1);
