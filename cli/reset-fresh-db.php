@@ -87,7 +87,45 @@ $knownTables = array_merge($tablesToClear, $tablesToPreserve);
 $actualTables = $pdo->query("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME")->fetchAll(PDO::FETCH_COLUMN);
 $unknownTables = array_values(array_diff($actualTables, $knownTables));
 
-// Verify foreign keys referencing preserved tables (only expected creator/updater links allowed).
+// Explicit allow-list of permitted foreign-key relationships (table.column -> referenced_table : DELETE_RULE).
+// Destructive reset refuses to execute if ANY unexpected foreign-key relationship exists.
+$allowedForeignKeys = [
+    'answer_corrections.attempt_id->attempts:CASCADE',
+    'answer_corrections.corrected_by->users:RESTRICT',
+    'answer_corrections.question_id->questions:CASCADE',
+    'attempts.quiz_id->quizzes:CASCADE',
+    'attempts.user_id->users:CASCADE',
+    'attempt_answers.attempt_id->attempts:CASCADE',
+    'attempt_answers.question_id->questions:CASCADE',
+    'attempt_answers.selected_option_id->options:SET NULL',
+    'batch_students.assigned_by->users:SET NULL',
+    'batch_students.batch_id->exam_batches:CASCADE',
+    'batch_students.user_id->users:CASCADE',
+    'exam_batches.created_by->users:SET NULL',
+    'exam_batches.quiz_id->quizzes:CASCADE',
+    'exam_interruptions.attempt_id->attempts:CASCADE',
+    'exam_interruptions.quiz_id->quizzes:CASCADE',
+    'exam_interruptions.user_id->users:CASCADE',
+    'feedback.user_id->users:SET NULL',
+    'import_batches.quiz_id->quizzes:CASCADE',
+    'import_batches.uploaded_by->users:SET NULL',
+    'master_questions.subject_id->subjects:RESTRICT',
+    'options.question_id->questions:CASCADE',
+    'questions.quiz_id->quizzes:CASCADE',
+    'question_versions.changed_by->users:SET NULL',
+    'question_versions.question_id->questions:CASCADE',
+    'quizzes.created_by->users:SET NULL',
+    'quizzes.subject_id->subjects:RESTRICT',
+    'quiz_config_history.changed_by->users:SET NULL',
+    'quiz_config_history.quiz_id->quizzes:CASCADE',
+    'retake_requests.attempt_id->attempts:CASCADE',
+    'retake_requests.quiz_id->quizzes:CASCADE',
+    'retake_requests.user_id->users:CASCADE',
+    'subjects.created_by->users:SET NULL',
+    'subject_units.subject_id->subjects:CASCADE',
+    'system_settings.updated_by->users:SET NULL',
+];
+
 $fks = $pdo->query("
     SELECT k.TABLE_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, r.DELETE_RULE
     FROM information_schema.KEY_COLUMN_USAGE k
@@ -97,14 +135,31 @@ $fks = $pdo->query("
     ORDER BY k.TABLE_NAME, k.COLUMN_NAME
 ")->fetchAll();
 
+$actualFkKeys = [];
+foreach ($fks as $fk) {
+    $actualFkKeys[] = "{$fk['TABLE_NAME']}.{$fk['COLUMN_NAME']}->{$fk['REFERENCED_TABLE_NAME']}:{$fk['DELETE_RULE']}";
+}
+$unexpectedFks = array_values(array_diff($actualFkKeys, $allowedForeignKeys));
+
 echo "=== Fresh Database Reset Plan (" . ($dryRun ? 'DRY RUN — NO CHANGES' : 'EXECUTING') . ") ===\n";
 echo "Active database tables discovered: " . count($actualTables) . "\n";
-echo "Foreign keys verified: " . count($fks) . "\n";
+echo "Foreign keys verified: " . count($fks) . " (" . count($unexpectedFks) . " unexpected)\n";
 
 if ($unknownTables) {
     fwrite(STDERR, "WARNING: Unclassified table(s) detected: " . implode(', ', $unknownTables) . "\n");
     if (!$dryRun) {
         fwrite(STDERR, "FATAL: Refusing to reset with unclassified tables present. Update cli/reset-fresh-db.php after reviewing them.\n");
+        exit(1);
+    }
+}
+
+if ($unexpectedFks) {
+    fwrite(STDERR, "WARNING: Unexpected foreign-key relationship(s) detected:\n");
+    foreach ($unexpectedFks as $ufk) {
+        fwrite(STDERR, "  - {$ufk}\n");
+    }
+    if (!$dryRun) {
+        fwrite(STDERR, "FATAL: Refusing to reset with unexpected foreign-key relationships present. Review schema and update allow-list in cli/reset-fresh-db.php.\n");
         exit(1);
     }
 }
