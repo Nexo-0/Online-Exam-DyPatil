@@ -1,15 +1,24 @@
-name: Deploy Online Exam System to AWS
+name: Validate & Deploy Online Exam System (AWS EC2 / Docker Compose)
 
 on:
+  pull_request:
+    branches:
+      - main
+      - production
+  push:
+    branches:
+      - main
+      - production
   workflow_dispatch:
     inputs:
       confirm_release:
-        description: 'Type DEPLOY to confirm approved production release'
+        description: 'Type DEPLOY to confirm an approved production release'
         required: true
         type: string
-  push:
-    branches:
-      - production
+      release_ref:
+        description: 'Approved Git tag or commit SHA to deploy (e.g. v1.0.0)'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -20,11 +29,13 @@ concurrency:
 
 jobs:
   validate:
-    name: PHP Syntax & Security Sanity Checks
+    name: PHP, JS, SQL, Docker & Secret Checks
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6.0.3
+        with:
+          ref: ${{ github.ref }}
 
       - name: Setup PHP 8.2
         uses: shivammathur/setup-php@v2
@@ -38,51 +49,75 @@ jobs:
           set -e
           find . -type f -name '*.php' -not -path './.git/*' -print0 | xargs -0 -n1 php -l
 
-      - name: Check JS syntax
+      - name: Check JavaScript syntax
         run: node --check assets/js/app.js
 
-      - name: Validate no tracked secrets or local dumps
+      - name: Validate SQL migrations can be parsed with strict sql_runner.php
+        run: |
+          php -r '
+            require "includes/sql_runner.php";
+            foreach (glob("database/migrations/[0-9][0-9][0-9]_*.sql") as $f) {
+              $stmts = sql_split_statements(file_get_contents($f));
+              if (!$stmts) { fwrite(STDERR, "Empty migration: $f\n"); exit(1); }
+              echo basename($f) . ": " . count($stmts) . " statements OK\n";
+            }
+          '
+
+      - name: Validate Docker Compose syntax (with placeholder env)
+        run: |
+          set -e
+          cp .env.example /tmp/ci-oes.env
+          docker compose --env-file /tmp/ci-oes.env config -q
+          rm -f /tmp/ci-oes.env
+
+      - name: Validate no tracked secrets, lock files, CSVs, or dumps
         run: |
           set -e
           ! git ls-files | grep -E '(config/config\.local\.php|config/\.hmac\.key|config/\.installed\.lock|^\.env$|\.sql\.gz$|\.pem$|\.key$)'
           test -f config/config.local.example.php
           test -f .env.example
+          test -f Dockerfile
+          test -f docker-compose.yml
+          test -f .dockerignore
           test -f health.php
           test -f database/migrations/migrate.php
 
-      - name: Validate migration runner syntax and presence
-        run: |
-          php -l database/migrations/migrate.php
-          ls -1 database/migrations/*.sql
-
   deploy:
-    name: Deploy to AWS EC2 (Manual Approval Required)
+    name: Deploy Approved Release to AWS EC2
     needs: validate
-    if: github.event_name == 'push' || github.event.inputs.confirm_release == 'DEPLOY'
+    # NEVER auto-deploy on push to main or production — explicit manual dispatch + approval ONLY.
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.confirm_release == 'DEPLOY'
     runs-on: ubuntu-latest
+    # Configure Required Reviewers on GitHub Settings -> Environments -> production.
     environment: production
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout approved release ref
+        uses: actions/checkout@v6.0.3
+        with:
+          ref: ${{ github.event.inputs.release_ref }}
 
-      - name: Prepare SSH key
+      - name: Prepare SSH key with pinned host key
         env:
           AWS_SSH_PRIVATE_KEY: ${{ secrets.AWS_SSH_PRIVATE_KEY }}
-          AWS_HOST: ${{ secrets.AWS_HOST }}
+          AWS_SSH_KNOWN_HOSTS: ${{ secrets.AWS_SSH_KNOWN_HOSTS }}
         run: |
+          set -euo pipefail
+          test -n "${AWS_SSH_KNOWN_HOSTS}" || { echo "ERROR: AWS_SSH_KNOWN_HOSTS secret must be pinned."; exit 1; }
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
           printf '%s\n' "$AWS_SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -H "$AWS_HOST" >> ~/.ssh/known_hosts
+          printf '%s\n' "$AWS_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
 
-      - name: Sync application files (excluding secrets, uploads, dumps, and installer)
+      - name: Sync release files WITHOUT deleting persistent data or server configs
         env:
           AWS_USER: ${{ secrets.AWS_USER }}
           AWS_HOST: ${{ secrets.AWS_HOST }}
           AWS_APP_PATH: ${{ secrets.AWS_APP_PATH }}
         run: |
-          rsync -az --delete \
+          set -euo pipefail
+          rsync -az \
             --exclude '.git/' \
             --exclude '.github/' \
             --exclude 'config/config.local.php' \
@@ -92,27 +127,36 @@ jobs:
             --exclude 'uploads/' \
             --exclude '*.csv' \
             --exclude 'install.php' \
-            --exclude 'emigrationsmigrate.php' \
             --exclude 'backups/' \
-            -e "ssh -i ~/.ssh/deploy_key" \
+            -e "ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes" \
             ./ "${AWS_USER}@${AWS_HOST}:${AWS_APP_PATH}/"
 
-      - name: Run safe tracked migrations, reload services, and check health
+      - name: Build image, run tracked migrations via ops profile, restart app, and verify health
         env:
           AWS_USER: ${{ secrets.AWS_USER }}
           AWS_HOST: ${{ secrets.AWS_HOST }}
           AWS_APP_PATH: ${{ secrets.AWS_APP_PATH }}
           PROD_HEALTH_URL: ${{ secrets.PROD_HEALTH_URL }}
         run: |
-          ssh -i ~/.ssh/deploy_key "${AWS_USER}@${AWS_HOST}" bash -se <<EOF
-            set -e
+          set -euo pipefail
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes "${AWS_USER}@${AWS_HOST}" bash -se <<EOF
+            set -euo pipefail
             cd "${AWS_APP_PATH}"
-            php database/migrations/migrate.php
-            sudo systemctl reload apache2 || sudo systemctl reload httpd || true
+            test -f .env
+            docker compose build app migrate
+            docker compose up -d db
+            docker compose --profile ops run --rm migrate php database/migrations/migrate.php
+            docker compose up -d --no-deps app
           EOF
-          sleep 3
-          curl -fsS --max-time 10 "${PROD_HEALTH_URL}" | grep -q '"ok":true'
-          echo "Production health check PASSED."
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS --max-time 5 "${PROD_HEALTH_URL}" | grep -q '"ok":true'; then
+              echo "Production health check PASSED on attempt ${i}."
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "ERROR: Production health check FAILED after deploy. Follow rollback procedure in docs/DEPLOYMENT.md." >&2
+          exit 1
 
       - name: Clean up SSH key
         if: always()

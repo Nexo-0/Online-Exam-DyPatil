@@ -1,0 +1,149 @@
+name: Deploy Staging (Isolated AWS EC2 / Docker Compose)
+
+# Completely isolated from production:
+# - Uses GitHub Environment `staging` (never `production`).
+# - Uses distinct STAGING_* secrets (never references AWS_* or PROD_* secrets).
+# - Separate concurrency group (`staging-deploy`).
+# - Manual dispatch ONLY; requires typing STAGING.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_staging:
+        description: 'Type STAGING to confirm deployment to the staging environment'
+        required: true
+        type: string
+      release_ref:
+        description: 'Branch, tag, or commit SHA to deploy to staging'
+        required: true
+        default: deployment-hardening
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-deploy
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Staging Pre-Deploy Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v6.0.3
+        with:
+          ref: ${{ github.event.inputs.release_ref }}
+
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo, pdo_mysql, mbstring, json, openssl, fileinfo
+          coverage: none
+
+      - name: Lint all PHP files
+        run: |
+          set -e
+          find . -type f -name '*.php' -not -path './.git/*' -print0 | xargs -0 -n1 php -l
+
+      - name: Check JavaScript syntax
+        run: node --check assets/js/app.js
+
+      - name: Validate SQL migrations with strict sql_runner.php
+        run: |
+          php -r '
+            require "includes/sql_runner.php";
+            foreach (glob("database/migrations/[0-9][0-9][0-9]_*.sql") as $f) {
+              $stmts = sql_split_statements(file_get_contents($f));
+              if (!$stmts) { fwrite(STDERR, "Empty migration: $f\n"); exit(1); }
+              echo basename($f) . ": " . count($stmts) . " statements OK\n";
+            }
+          '
+
+      - name: Validate Docker Compose syntax (placeholder env)
+        run: |
+          set -e
+          cp .env.example /tmp/ci-oes-staging.env
+          docker compose --env-file /tmp/ci-oes-staging.env config -q
+          rm -f /tmp/ci-oes-staging.env
+
+  deploy-staging:
+    name: Deploy to Isolated Staging Host
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.confirm_staging == 'STAGING'
+    runs-on: ubuntu-latest
+    # Configure Required Reviewers & staging-only secrets on GitHub Settings -> Environments -> staging.
+    environment: staging
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v6.0.3
+        with:
+          ref: ${{ github.event.inputs.release_ref }}
+
+      - name: Prepare staging SSH key with pinned host key
+        env:
+          STAGING_SSH_PRIVATE_KEY: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
+          STAGING_SSH_KNOWN_HOSTS: ${{ secrets.STAGING_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test -n "${STAGING_SSH_KNOWN_HOSTS}" || { echo "ERROR: STAGING_SSH_KNOWN_HOSTS secret must be pinned."; exit 1; }
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$STAGING_SSH_PRIVATE_KEY" > ~/.ssh/staging_deploy_key
+          chmod 600 ~/.ssh/staging_deploy_key
+          printf '%s\n' "$STAGING_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Sync staging files WITHOUT deleting persistent data or configs
+        env:
+          STAGING_USER: ${{ secrets.STAGING_USER }}
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+          STAGING_APP_PATH: ${{ secrets.STAGING_APP_PATH }}
+        run: |
+          set -euo pipefail
+          rsync -az \
+            --exclude '.git/' \
+            --exclude '.github/' \
+            --exclude 'config/config.local.php' \
+            --exclude 'config/.hmac.key' \
+            --exclude 'config/.installed.lock' \
+            --exclude '.env' \
+            --exclude 'uploads/' \
+            --exclude '*.csv' \
+            --exclude 'install.php' \
+            --exclude 'backups/' \
+            -e "ssh -i ~/.ssh/staging_deploy_key -o StrictHostKeyChecking=yes" \
+            ./ "${STAGING_USER}@${STAGING_HOST}:${STAGING_APP_PATH}/"
+
+      - name: Build, migrate via ops profile, restart staging app, and check health
+        env:
+          STAGING_USER: ${{ secrets.STAGING_USER }}
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+          STAGING_APP_PATH: ${{ secrets.STAGING_APP_PATH }}
+          STAGING_HEALTH_URL: ${{ secrets.STAGING_HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/staging_deploy_key -o StrictHostKeyChecking=yes "${STAGING_USER}@${STAGING_HOST}" bash -se <<EOF
+            set -euo pipefail
+            cd "${STAGING_APP_PATH}"
+            test -f .env
+            docker compose -p oes_staging build app migrate
+            docker compose -p oes_staging up -d db
+            docker compose -p oes_staging --profile ops run --rm migrate php cli/init-fresh-db.php
+            docker compose -p oes_staging up -d --no-deps app
+          EOF
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS --max-time 5 "${STAGING_HEALTH_URL}" | grep -q '"ok":true'; then
+              echo "Staging health check PASSED on attempt ${i}."
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "ERROR: Staging health check FAILED after deploy." >&2
+          exit 1
+
+      - name: Clean up staging SSH key
+        if: always()
+        run: rm -f ~/.ssh/staging_deploy_key

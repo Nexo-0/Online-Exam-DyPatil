@@ -1,37 +1,23 @@
-# Local Installation Guide (Windows / XAMPP)
+# Local Installation Guide (Windows / XAMPP & Docker)
 
 **DY Patil Polytechnic, Ambi — Online Examination System**  
 **Developed by Kunal Petare**
 
 ---
 
-## 1. Prerequisites
+## Option 1 — Windows / XAMPP (Local Development)
 
-- Windows 10/11 with **XAMPP** (PHP 8.0+ / 8.2 recommended, Apache 2.4, MariaDB 10.4+)
-- Required PHP extensions (verify in `php.ini` / `php -m`):
-  - `pdo`
-  - `pdo_mysql`
-  - `mbstring`
-  - `json`
-  - `openssl`
-  - `fileinfo`
+### 1. Prerequisites
+- Windows 10/11 with **XAMPP** (PHP `8.0+`, `8.2` recommended; Apache 2.4; MariaDB 10.4+).
+- Required PHP extensions: `pdo`, `pdo_mysql`, `mbstring`, `json`, `openssl`, `fileinfo`.
 
----
-
-## 2. Place Project Files
-
-Clone or copy the repository into:
-
+### 2. Place Project Files
 ```text
 C:\xampp\htdocs\Online-Exam-DyPatil
 ```
 
----
-
-## 3. Create the Empty Database
-
-1. Start **Apache** and **MySQL** manually from the **XAMPP Control Panel**.
-2. Open phpMyAdmin (`http://localhost/phpmyadmin`) or run via MySQL CLI:
+### 3. Create the Empty Database
+Start **Apache** and **MySQL** manually from the **XAMPP Control Panel**, then run:
 
 ```sql
 CREATE DATABASE online_exam_system
@@ -39,11 +25,8 @@ CREATE DATABASE online_exam_system
   COLLATE utf8mb4_unicode_ci;
 ```
 
----
-
-## 4. Environment Configuration
-
-Create `config/config.local.php` by copying `config/config.local.example.php`:
+### 4. Configure Environment (`config/config.local.php`)
+Copy `config/config.local.example.php` to `config/config.local.php` (gitignored; loaded **before** defaults in `config/config.php`):
 
 ```php
 <?php
@@ -52,65 +35,60 @@ declare(strict_types=1);
 define('DB_HOST', '127.0.0.1');
 define('DB_PORT', 3306);
 define('DB_NAME', 'online_exam_system');
-define('DB_USER', 'root');
+define('DB_USER', 'root');           // For production use a SELECT/INSERT/UPDATE/DELETE-only user
 define('DB_PASS', '');
+define('DB_MIGRATION_USER', '');     // Optional locally; required separately in production
+define('DB_MIGRATION_PASS', '');
 
 define('APP_DEBUG', false);
-define('APP_FORCE_HTTPS', false); // false for local HTTP; true behind HTTPS in production
-
+define('APP_FORCE_HTTPS', false);
+define('APP_TRUST_PROXY', false);
 define('SUPERADMIN_EMAIL', '');
 define('APP_HMAC_SECRET', 'REPLACE_WITH_64_HEX_RANDOM_SECRET');
 ```
 
-Generate a secure HMAC secret from PowerShell/CLI:
-
+Generate `APP_HMAC_SECRET`:
 ```powershell
 C:\xampp\php\php.exe -r "echo bin2hex(random_bytes(32)) . PHP_EOL;"
 ```
 
-Never commit `config/config.local.php`, `config/.hmac.key`, or `config/.installed.lock`.
+### 5. Run Fresh Setup
+- **Web Installer:** Open `http://localhost/Online-Exam-DyPatil/install.php`, complete Step 1 (clean schema + Migrations `001`–`010` + initial Super Admin with 12+ char password), and complete **mandatory Step 2 (TOTP MFA verification)** to write `config/.installed.lock`.
+- **CLI Alternative:**
+  ```powershell
+  C:\xampp\php\php.exe cli\init-fresh-db.php
+  C:\xampp\php\php.exe cli\create-superadmin.php "Full Name" "admin@example.edu"
+  ```
 
----
-
-## 5. Run Initial Setup & Migrations
-
-### Option A — Web Installer (Fresh Database)
-
-1. Open `http://localhost/Online-Exam-DyPatil/install.php`.
-2. Confirm every environment readiness check is green.
-3. Fill in your **Super Admin** full name, email, and a strong password (minimum 12 characters with uppercase, lowercase, digit, and special character).
-4. Submit to apply the clean base schema (zero sample quizzes), Migrations `001`–`010`, and Subject `316313` + its 5 official syllabus units.
-5. **Step 2 (MFA):** Scan the offline SVG QR code with an authenticator app, record the 8 one-time recovery codes offline, and enter the live 6-digit code to activate MFA and write `config/.installed.lock`.
-6. Delete `install.php` (or keep it removed from public web roots).
-
-### Option B — CLI Setup
-
-If you prefer CLI provisioning after importing schema/migrations:
-
+Verify migrations anytime:
 ```powershell
-C:\xampp\php\php.exe database\migrations\migrate.php
-C:\xampp\php\php.exe cli\create-superadmin.php "Your Name" "admin@example.edu"
+C:\xampp\php\php.exe database\migrations\migrate.php --verify-only
 ```
 
 ---
 
-## 6. First Login & MFA Verification
+## Option 2 — Local Docker Compose
 
-- **Super Admin Console:** `http://localhost/Online-Exam-DyPatil/superadmin/login.php`
-- **Teacher Admin Portal:** `http://localhost/Online-Exam-DyPatil/admin/login.php`
-- **Student Portal:** `http://localhost/Online-Exam-DyPatil/login.php`
+```bash
+cp .env.example .env
+# Edit .env with strong unique passwords and a 64-hex OES_HMAC_SECRET
+docker compose up -d db
+docker compose build app migrate
+docker compose --profile ops run --rm migrate php cli/init-fresh-db.php
+docker compose --profile ops run --rm migrate php cli/create-superadmin.php "Full Name" "admin@example.edu"
+docker compose up -d app
+```
 
-If you skipped Step 2 MFA during install, sign in to the Super Admin Console and immediately visit **MFA Security** (`/superadmin/mfa.php`) to enroll TOTP MFA.
+The app listens on `http://127.0.0.1:8080` (for local HTTP testing, set `OES_FORCE_HTTPS=false` in `.env`). MariaDB (`db`) is internal-only and never exposes port `3306`.
 
 ---
 
-## 7. Common Installation Errors
+## Common Installation Errors
 
 | Error / Symptom | Likely Cause & Fix |
 |---|---|
-| `Cannot connect to the configured database` | MySQL is stopped, credentials in `config/config.local.php` are wrong, or the target database has not been created yet. |
-| `Missing required PHP extensions` | Enable the listed extension in `C:\xampp\php\php.ini` (remove leading `;`) and restart Apache. |
-| `config/ directory must be writable` | Grant write permission to the web server user on `config/` so `.installed.lock` can be created. |
-| `Installer Locked` (`HTTP 403`) | `config/.installed.lock` exists. This is intentional to protect live data. |
-| `Installation Already Complete` (`HTTP 403`) | All migrations and a Super Admin account already exist. Delete `install.php` and use `migrate.php` for upgrades. |
-| `Invalid or expired security token` | Session cookie expired or cookies disabled. Refresh the page and retry. |
+| `Cannot connect to the configured database` | MySQL/MariaDB is stopped, credentials are wrong, or the target DB does not exist. |
+| `Checksum mismatch for already-applied migration` | An immutable migration file (`001`–`010`) was modified after applying. Restore the original file and add a new migration (`011_...`). |
+| `Installer Locked` (`HTTP 403`) | `config/.installed.lock` exists. Delete `install.php` after setup. |
+| `Missing required PHP extensions` | Enable the extension in `php.ini` and restart Apache. |
+| `Backup file must be stored OUTSIDE the application web root` | Store `mysqldump` backups in a separate directory such as `C:\xampp\backups\` or `/var/backups/online-exam/`. |

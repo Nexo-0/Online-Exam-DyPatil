@@ -260,6 +260,12 @@ function is_https_request(): bool
     if (!empty($_SERVER['SERVER_PORT']) && (int) $_SERVER['SERVER_PORT'] === 443) {
         return true;
     }
+    if (defined('APP_TRUST_PROXY') && APP_TRUST_PROXY) {
+        $xfp = strtolower(trim((string) ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')));
+        if ($xfp === 'https') {
+            return true;
+        }
+    }
     return false;
 }
 

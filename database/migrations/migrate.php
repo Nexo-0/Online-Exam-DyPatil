@@ -1,8 +1,17 @@
 <?php
 /**
- * CLI-only database migration runner (tracks applied migrations in `schema_migrations`
- * so one-time data migrations like 008 NEVER re-execute during CI/CD deploys).
- * Usage: php database/migrations/migrate.php
+ * CLI-only Strict Database Migration Runner.
+ *
+ * - Uses the privileged migration DB connection (`migration_db()`).
+ * - Splits SQL using the quote-aware state machine in `includes/sql_runner.php`.
+ * - Stops immediately (fail-fast) on any unexpected error; only explicit MySQL/MariaDB
+ *   idempotent DDL error codes are tolerated.
+ * - Verifies post-migration schema invariants before recording a file in `schema_migrations`.
+ * - Tracks normalized SHA-256 checksums to detect tampering with immutable migrations.
+ *
+ * Usage:
+ *   php database/migrations/migrate.php
+ *   php database/migrations/migrate.php --verify-only
  */
 declare(strict_types=1);
 
@@ -12,17 +21,9 @@ if (PHP_SAPI !== 'cli') {
 }
 
 require_once __DIR__ . '/../../includes/db.php';
+require_once __DIR__ . '/../../includes/sql_runner.php';
 
-$pdo = db();
-$pdo->exec('
-    CREATE TABLE IF NOT EXISTS `schema_migrations` (
-      `filename`   VARCHAR(120) NOT NULL,
-      `applied_at` TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (`filename`)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-');
-
-$applied = array_flip($pdo->query('SELECT filename FROM schema_migrations')->fetchAll(PDO::FETCH_COLUMN));
+$verifyOnly = in_array('--verify-only', array_slice($argv, 1), true);
 
 $files = [
     __DIR__ . '/001_dypatil_upgrade.sql',
@@ -37,53 +38,103 @@ $files = [
     __DIR__ . '/010_passing_marks_and_subject_fix.sql',
 ];
 
-$recStmt = $pdo->prepare('INSERT IGNORE INTO schema_migrations (filename) VALUES (?)');
-$hadError = false;
+try {
+    $pdo = migration_db(false);
+    sql_ensure_migrations_table($pdo);
+} catch (Throwable $e) {
+    fwrite(STDERR, "FATAL: Unable to connect with migration database credentials: " . $e->getMessage() . "\n");
+    exit(1);
+}
+
+$appliedRows = $pdo->query('SELECT filename, checksum FROM schema_migrations')->fetchAll();
+$applied = [];
+foreach ($appliedRows as $row) {
+    $applied[(string) $row['filename']] = $row['checksum'] !== null ? (string) $row['checksum'] : null;
+}
+
+$recStmt = $pdo->prepare(
+    'INSERT INTO schema_migrations (filename, checksum) VALUES (?, ?) ON DUPLICATE KEY UPDATE checksum = COALESCE(checksum, VALUES(checksum))'
+);
+$updChecksumStmt = $pdo->prepare(
+    'UPDATE schema_migrations SET checksum = ? WHERE filename = ? AND checksum IS NULL'
+);
 
 foreach ($files as $sqlFile) {
     $name = basename($sqlFile);
     if (!is_file($sqlFile)) {
-        fwrite(STDERR, "Migration file not found: {$sqlFile}\n");
+        fwrite(STDERR, "FATAL: Migration file not found: {$sqlFile}\n");
         exit(1);
     }
-    if (isset($applied[$name])) {
-        echo "{$name}: already applied (skipped).\n";
+
+    $checksum = sql_file_checksum($sqlFile);
+
+    if (array_key_exists($name, $applied)) {
+        $recorded = $applied[$name];
+        if ($recorded !== null && !hash_equals($recorded, $checksum)) {
+            fwrite(STDERR, "FATAL: Checksum mismatch for already-applied migration {$name}! Immutable migrations must never be modified.\n");
+            exit(1);
+        }
+        if ($recorded === null && !$verifyOnly) {
+            $updChecksumStmt->execute([$checksum, $name]);
+        }
+        if ($verifyOnly) {
+            sql_verify_migration_outcome($pdo, $name);
+            echo "{$name}: verified (applied).\n";
+        } else {
+            echo "{$name}: already applied (skipped).\n";
+        }
         continue;
     }
 
-    $sql = file_get_contents($sqlFile);
-    if ($sql === false) {
-        fwrite(STDERR, "Unable to read {$sqlFile}\n");
+    if ($verifyOnly) {
+        fwrite(STDERR, "PENDING: {$name} has not been applied yet.\n");
         exit(1);
     }
-    $sql = preg_replace('/^\s*--.*$/m', '', $sql) ?? $sql;
-    $statements = array_filter(array_map('trim', explode(';', $sql)), fn($s) => $s !== '');
-    $ok = 0;
-    $fail = 0;
-    foreach ($statements as $stmt) {
+
+    $rawSql = file_get_contents($sqlFile);
+    if ($rawSql === false) {
+        fwrite(STDERR, "FATAL: Unable to read {$sqlFile}\n");
+        exit(1);
+    }
+
+    try {
+        $statements = sql_split_statements($rawSql);
+    } catch (Throwable $e) {
+        fwrite(STDERR, "FATAL [{$name}]: SQL parse error: {$e->getMessage()}\n");
+        exit(1);
+    }
+
+    $executed = 0;
+    $skippedIdempotent = 0;
+    foreach ($statements as $idx => $stmt) {
         try {
             $pdo->exec($stmt);
-            $ok++;
-        } catch (Throwable $e) {
-            $msg = $e->getMessage();
-            if (str_contains($msg, 'Duplicate key name')
-                || str_contains($msg, 'already exists')
-                || str_contains($msg, 'Duplicate foreign key')
-                || str_contains($msg, 'Duplicate key on write or update')
-                || str_contains($msg, 'errno: 121')
-                || str_contains($msg, 'CONSTRAINT `fk_')) {
-                $ok++;
+            $executed++;
+        } catch (PDOException $e) {
+            if (sql_is_idempotent_ddl_error($e, $stmt)) {
+                $skippedIdempotent++;
                 continue;
             }
-            $fail++;
-            $hadError = true;
-            fwrite(STDERR, "Warning [{$name}]: " . substr($stmt, 0, 80) . "...\n  {$msg}\n");
+            $code = isset($e->errorInfo[1]) ? (int) $e->errorInfo[1] : 0;
+            fwrite(
+                STDERR,
+                "FATAL [{$name}] statement #" . ($idx + 1) . " (driver code {$code}): "
+                . substr($stmt, 0, 120) . "\n  {$e->getMessage()}\n"
+            );
+            exit(1);
         }
     }
-    if ($fail === 0) {
-        $recStmt->execute([$name]);
+
+    try {
+        sql_verify_migration_outcome($pdo, $name);
+    } catch (Throwable $e) {
+        fwrite(STDERR, "FATAL [{$name}]: {$e->getMessage()}\n");
+        exit(1);
     }
-    echo "{$name}: executed {$ok} / " . count($statements) . " statements" . ($fail ? " ({$fail} warnings)" : "") . ".\n";
+
+    $recStmt->execute([$name, $checksum]);
+    echo "{$name}: applied ({$executed} executed, {$skippedIdempotent} idempotent skips, verified).\n";
 }
 
-exit($hadError ? 1 : 0);
+echo $verifyOnly ? "All migrations verified successfully.\n" : "All migrations up to date.\n";
+exit(0);
