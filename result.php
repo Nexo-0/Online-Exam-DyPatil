@@ -21,7 +21,7 @@ if ($attemptId <= 0) {
 
 $pdo = db();
 $stmt = $pdo->prepare('
-    SELECT a.*, q.title AS quiz_title, q.tag AS quiz_tag, q.course_code, q.passing_percent,
+    SELECT a.*, q.title AS quiz_title, q.tag AS quiz_tag, q.course_code, q.passing_marks, q.passing_percent,
            q.allow_retake_requests,
            u.name AS student_name, u.roll_no AS student_roll, u.email AS student_email
     FROM attempts a
@@ -195,7 +195,8 @@ $brk->execute([$attemptId]);
 $breakdown = $brk->fetchAll();
 
 $pct = $att['total_marks'] > 0 ? round($att['score'] * 100 / $att['total_marks'], 1) : 0.0;
-$passed = $pct >= (float) $att['passing_percent'];
+$pfEval = evaluate_pass_fail((float) $att['score'], (float) $att['total_marks'], $att);
+$passed = $pfEval['passed'];
 $grade = grade_letter($pct);
 
 $interruptions = [];
@@ -237,7 +238,7 @@ include __DIR__ . '/includes/header.php';
           &middot; Time: <?= e(format_duration_seconds((int) $att['time_taken_sec'])) ?>
         </p>
         <div class="row g-2 mb-3">
-          <div class="col-3"><div class="bg-soft p-2 rounded text-center"><div class="stat-label">Score</div><div class="fs-5 fw-bold tabular-nums"><?= (int) $att['score'] ?>/<?= (int) $att['total_marks'] ?></div></div></div>
+          <div class="col-3"><div class="bg-soft p-2 rounded text-center"><div class="stat-label">Score</div><div class="fs-5 fw-bold tabular-nums"><?= e(format_score($att['score'])) ?>/<?= e(format_score($att['total_marks'])) ?></div></div></div>
           <div class="col-3"><div class="bg-soft p-2 rounded text-center"><div class="stat-label">Correct</div><div class="fs-5 fw-bold text-success tabular-nums"><?= (int) $att['correct_count'] ?></div></div></div>
           <div class="col-3"><div class="bg-soft p-2 rounded text-center"><div class="stat-label">Wrong</div><div class="fs-5 fw-bold text-danger tabular-nums"><?= (int) $att['wrong_count'] ?></div></div></div>
           <div class="col-3"><div class="bg-soft p-2 rounded text-center"><div class="stat-label">Skipped</div><div class="fs-5 fw-bold text-warning tabular-nums"><?= (int) $att['unanswered_count'] ?></div></div></div>

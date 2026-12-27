@@ -1,290 +1,131 @@
-# 🎓 Online Exam System
+# DY Patil Polytechnic, Ambi — Online Examination System
 
-> A modern, secure, **PHP 8 + MySQL** online examination platform — designed to be a great college mini-project and a clean, production-quality codebase to learn from.
+Supervised MCQ-based online examination platform built for **DY Patil Polytechnic, Ambi** (Course **316313 — Emerging Trends in Computer Engineering and Information Technology**).
 
-[![PHP](https://img.shields.io/badge/PHP-8.0%2B-777BB4?logo=php&logoColor=white)](https://www.php.net/)
-[![MySQL](https://img.shields.io/badge/MySQL-5.7%2B-4479A1?logo=mysql&logoColor=white)](https://www.mysql.com/)
-[![Bootstrap](https://img.shields.io/badge/Bootstrap-5.3-7952B3?logo=bootstrap&logoColor=white)](https://getbootstrap.com/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](#contributing)
+**Developed by Kunal Petare**
 
 ---
 
-## ✨ Features
+## Overview
 
-- 🔐 **Role-based authentication** — separate student and admin flows, bcrypt-hashed passwords, CSRF protection, session regeneration on login.
-- ⏱️ **Timed exams** — per-quiz countdown timer with auto-submit, anti-leave warning, and a question palette for jumping around.
-- 🧠 **Instant grading & detailed breakdown** — see correct/wrong/skipped answers and the actual correct option per question.
-- 📊 **Charts & analytics** — score trends, accuracy by topic, attempts-over-time (powered by Chart.js).
-- 🏆 **Leaderboard** — global ranking by total marks earned.
-- 📄 **PDF / CSV export** — print-ready PDF reports of any attempt + bulk CSV exports for admins.
-- 🛠️ **Full admin panel** — CRUD for quizzes/questions, manage students, view all attempts, read feedback, system analytics.
-- 🌗 **Dark / light mode** with theme persistence.
-- 📱 **Mobile-friendly** Bootstrap 5 UI.
-- 🛡️ **Secure by default** — PDO prepared statements everywhere, strict SQL mode, HTML escaping, CSRF tokens on every form.
+The platform is designed for supervised college computer laboratories and single-server AWS EC2 hosting without Composer, Node.js, or frontend build steps. It separates three strictly enforced roles:
+
+- **Student** — minimal 3-item navigation (`Dashboard`, `Examination`, `Account Management`), server-authoritative timer, autosave, shuffled question/option order persisted per attempt, fullscreen prompt, and 3-strike server-side integrity monitoring.
+- **Teacher Admin** — subject & syllabus scope management, 3-case CSV question bank import (new / active duplicate / confirmed retired reactivation), independent exam policies with absolute passing marks, immutable snapshot locking, student management, retake handling, incident review, and simplified results + 7-column CSV export.
+- **Super Admin (private console)** — separate sign-in with RFC 6238 TOTP MFA & offline SVG QR enrollment, teacher account lifecycle, global safety limits, retake overrides, isolated Test Lab (`ADMIN_TEST`), immutable audit & security logs, and HMAC-SHA256-signed post-submission answer corrections.
 
 ---
 
-## 🖼️ Screenshots
+## Technology Stack
 
-### Landing page
-> Hero section with live exam preview + feature grid.
-
-![Landing page](assets/img/screenshots/landing.png)
-
-### Student dashboard
-> At-a-glance KPI cards, score-trend chart (Chart.js), and recent attempts.
-
-![Student dashboard](assets/img/screenshots/dashboard.png)
-
-### Timed exam
-> Sticky countdown timer, sticky question palette, and accessible radio options. Auto-submits at zero.
-
-![Timed exam](assets/img/screenshots/exam.png)
-
-### Result page
-> Animated score ring, pass/fail grade, per-question breakdown, and PDF / CSV export buttons.
-
-![Result](assets/img/screenshots/result.png)
-
-### Admin dashboard
-> System KPIs, 14-day attempts bar chart, and a live feed of recent attempts.
-
-![Admin dashboard](assets/img/screenshots/admin-dashboard.png)
-
-### Admin analytics
-> 30-day attempts trend, accuracy doughnut by topic, and a per-quiz summary table.
-
-![Admin analytics](assets/img/screenshots/admin-analytics.png)
+- **Backend:** PHP 8.2 (compatible with PHP 8.0+), PDO with native prepared statements
+- **Database:** MariaDB 10.4+ / MySQL 8.0+ (`InnoDB`, `utf8mb4_unicode_ci`)
+- **Frontend:** HTML5, CSS3, Bootstrap 5.3.3, Bootstrap Icons 1.11.3, Vanilla JavaScript, Chart.js 4.4.4 (loaded only on analytics/dashboard pages)
+- **Hosting:** Apache 2.4 (`mod_rewrite`, `mod_headers`) or Nginx + PHP-FPM on a single AWS EC2 instance
 
 ---
 
-## 🚀 Quick start (XAMPP / WAMP / MAMP)
+## Requirements
 
-This project was deliberately designed to require **no Composer, no Node, no build step**. If you've got XAMPP running, you can be live in under two minutes.
+- PHP `8.0+` (`8.2` recommended) with extensions: `pdo`, `pdo_mysql`, `mbstring`, `json`, `openssl`, `fileinfo`
+- MySQL `8.0+` or MariaDB `10.4+`
+- Apache `2.4+` (or Nginx + PHP-FPM) with TLS/HTTPS in production
+- No Composer or Node.js runtime dependencies required
 
-### 1. Clone into your web root
+---
+
+## Screenshots
+
+> Current image files in `assets/img/screenshots/` are legacy pre-redesign captures retained temporarily in the repository. Fresh production screenshots should be captured after the clean release is installed on EC2 and approved for public display.
+
+---
+
+## Local Installation (Windows / XAMPP)
+
+1. Place the project in `C:\xampp\htdocs\Online-Exam-DyPatil`.
+2. Copy `config/config.local.example.php` to `config/config.local.php` and set your local DB credentials (`APP_DEBUG = false`, `APP_FORCE_HTTPS = false` for HTTP localhost).
+3. Start **Apache** and **MySQL** in the XAMPP Control Panel and create an empty database (`online_exam_system`, `utf8mb4_unicode_ci`).
+4. Open `http://localhost/Online-Exam-DyPatil/install.php` in your browser:
+   - Step 1 runs the clean base schema (zero sample quizzes), applies Migrations `001`–`010`, and creates your single initial Super Admin account.
+   - Step 2 offers immediate offline TOTP MFA enrollment and writes `config/.installed.lock`.
+5. Delete `install.php` after setup (or keep it removed in production).
+
+Full walkthrough: [docs/INSTALLATION.md](docs/INSTALLATION.md).
+
+---
+
+## AWS EC2 Deployment Overview
+
+Designed for a **single AWS EC2 instance** (Ubuntu 22.04/24.04 or Amazon Linux 2023) with Apache/Nginx, PHP 8.2, MariaDB/MySQL, and HTTPS. Automated validation and deployment run via `.github/workflows/deploy.yml` (manual confirmation `DEPLOY` or approved push to `production`). `install.php` is excluded from automated CI/CD rsync deploys after initial setup.
+
+Full runbook: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+---
+
+## Database Migrations
+
+Apply any pending tracked migrations safely from the command line:
 
 ```bash
-git clone https://github.com/aashishbharti04/online-exam-system.git
-# Move it into your XAMPP htdocs (Windows example):
-mv online-exam-system "/c/xampp/htdocs/online-exam-system"
+php database/migrations/migrate.php
 ```
 
-### 2. Configure the database connection
-
-Open [`config/config.php`](config/config.php) and verify the values match your local MySQL:
-
-```php
-const DB_HOST = '127.0.0.1';
-const DB_PORT = 3306;
-const DB_NAME = 'online_exam_system';
-const DB_USER = 'root';
-const DB_PASS = '';        // XAMPP default
-```
-
-> Prefer to keep secrets out of git? Create `config/config.local.php` with your overrides — it's gitignored.
-
-### 3. Run the one-time installer
-
-Start Apache + MySQL in XAMPP, then in your browser:
-
-```
-http://localhost/online-exam-system/install.php
-```
-
-The installer will:
-
-1. Create the `online_exam_system` database
-2. Import all tables + 5 sample quizzes (15 questions)
-3. Create your **admin account** with a bcrypt-hashed password
-4. Optionally create a demo student (`student@oes.local` / `student@123`)
-
-When you're done, **delete `install.php`** from the server.
-
-### 4. Sign in
-
-- **Student**: <http://localhost/online-exam-system/login.php>
-- **Admin**:   <http://localhost/online-exam-system/admin/login.php>
-
-That's it. 🎉
+Applied filenames are recorded in `schema_migrations`, so one-time data migrations never re-execute on future deployments. See [docs/DATABASE.md](docs/DATABASE.md).
 
 ---
 
-## 🏗️ Project structure
+## Security Summary
 
-```
-online-exam-system/
-├── index.php              Landing page (with feature tour)
-├── install.php            One-time installer (delete after use)
-├── login.php              Student sign-in
-├── register.php           Student sign-up
-├── logout.php
-├── dashboard.php          Student dashboard (stats + trend chart)
-├── exams.php              Browse / filter available exams
-├── take-exam.php          Timed exam UI with question palette
-├── submit-exam.php        Grading + persistence
-├── result.php             Result page with detailed breakdown
-├── history.php            All attempts + accuracy chart
-├── leaderboard.php        Global top-50 ranking
-├── profile.php            Edit profile + change password
-├── feedback.php           Submit feedback / bug report
-├── export.php             CSV + printable-PDF export
-│
-├── admin/                 Admin panel (role: admin)
-│   ├── login.php
-│   ├── dashboard.php      KPIs + attempts chart + recent activity
-│   ├── quizzes.php        Quiz CRUD
-│   ├── questions.php      Question CRUD with options
-│   ├── attempts.php       View / filter / CSV-export all attempts
-│   ├── users.php          Manage students (toggle, delete)
-│   ├── feedback.php       Read & manage feedback
-│   └── analytics.php      System-wide analytics
-│
-├── includes/              Shared PHP — db, auth, header, footer, helpers
-├── config/                Application config
-├── database/
-│   └── schema.sql         Full schema + sample content
-├── assets/
-│   ├── css/style.css      Custom theme
-│   ├── js/app.js          Timer, theme toggle, helpers
-│   └── img/
-└── uploads/               (reserved)
+- Argon2id (or bcrypt fallback) password hashing via `password_hash()`.
+- Native PDO prepared statements (`ATTR_EMULATE_PREPARES = false`) and strict SQL mode.
+- CSRF tokens validated on every state-changing form and AJAX/fetch endpoint.
+- HttpOnly, SameSite=Lax, Secure (on HTTPS) session cookies with idle & absolute expiration.
+- Rate limiting on logins and student self-registration.
+- Role-based access control enforced server-side on every route (Super Admin role is never referenced in Teacher Admin views).
+- Pure-PHP RFC 6238 TOTP MFA with offline SVG QR code (`includes/qrcode.php`) and 8 hashed one-time recovery codes.
+- Server-authoritative timer, shuffle mapping, 3-strike `auto_submit`, and `SELECT ... FOR UPDATE` race protection.
+- Direct HTTP access denied to `config/`, `database/`, `includes/`, `cli/`, `.env`, `*.sql`, `*.csv`, and `*.md` via `.htaccess`.
+
+Full details and honest browser limitations: [docs/SECURITY.md](docs/SECURITY.md).
+
+---
+
+## Project Structure
+
+```text
+Online-Exam-DyPatil/
+├── admin/                  Teacher Admin portal (subjects, exams, bank, CSV, results, incidents, retakes)
+├── superadmin/             Private Super Admin console (MFA, teachers, corrections, settings, audit, Test Lab)
+├── assets/                 CSS design system, vanilla JS (timer, autosave, integrity), DY Patil logo
+├── cli/                    CLI-only tools (create-superadmin.php, reset-fresh-db.php)
+├── config/                 config.php, config.local.example.php, .htaccess (secrets gitignored)
+├── database/               Base schema.sql & versioned immutable migrations 001–010 + migrate.php
+├── docs/                   Complete product, deployment, database, security & user documentation
+├── includes/               Shared auth, db, security, TOTP/QR, helpers, header & footer
+├── uploads/                Reserved upload directory (.htaccess protected)
+├── install.php             One-time production installer (lock + delete after setup)
+├── health.php              Minimal JSON health check endpoint for ALB/CI smoke tests
+├── index.php               Institutional landing page
+├── login.php / register.php / logout.php / profile.php
+├── dashboard.php / exams.php / exam-instructions.php
+├── take-exam.php / autosave-answer.php / log-interruption.php / submit-exam.php / result.php / export.php
+└── .github/workflows/      GitHub Actions lint, secret-scan & EC2 deploy workflow
 ```
 
 ---
 
-## 🗃️ Database schema
+## Documentation
 
-7 normalised tables with proper foreign keys, indexes, and `utf8mb4` charset:
-
-| Table              | Purpose                                       |
-| ------------------ | --------------------------------------------- |
-| `users`            | Students + admins (role-based)                 |
-| `quizzes`          | Quiz metadata (title, duration, passing %)     |
-| `questions`        | Questions belonging to a quiz                  |
-| `options`          | Choices for each question (one correct)        |
-| `attempts`         | One row per submitted exam attempt             |
-| `attempt_answers`  | Per-question record of what the student picked |
-| `feedback`         | User feedback / bug reports                    |
-
-Full DDL lives in [`database/schema.sql`](database/schema.sql).
+- [Installation Guide](docs/INSTALLATION.md)
+- [AWS EC2 Deployment Guide](docs/DEPLOYMENT.md)
+- [Student & Teacher User Guide](docs/USER_GUIDE.md)
+- [Super Admin Guide](docs/ADMIN_GUIDE.md)
+- [Database Schema & Reset Guide](docs/DATABASE.md)
+- [Security Architecture & Limitations](docs/SECURITY.md)
 
 ---
 
-## 🛡️ Security model
+## Attribution
 
-This project deliberately demonstrates a **modern, secure baseline** for PHP web apps:
-
-- **Passwords** stored with `password_hash(PASSWORD_BCRYPT)` and verified with `password_verify`.
-- **All SQL** uses **PDO prepared statements** — zero string interpolation into queries.
-- **CSRF tokens** on every state-changing form (and verified server-side).
-- **Session security**: HttpOnly + SameSite=Lax cookies, regeneration on login, distinct session name.
-- **Output escaping**: every dynamic value goes through `htmlspecialchars(..., ENT_QUOTES)` via the `e()` helper.
-- **Strict SQL mode** enabled at connection time.
-- **Time-taken** is computed server-side (session-tracked) — students can't fake their timer client-side.
-
----
-
-## 🧪 Default credentials
-
-After running the installer, you can sign in with whatever you set up. If you accepted the defaults during install:
-
-| Role    | Email               | Password      |
-| ------- | ------------------- | ------------- |
-| Admin   | _whatever you chose_ | _whatever you chose_ |
-| Student | `student@oes.local` | `student@123` |
-
-> ⚠️ **Change these in any non-local environment.**
-
----
-
-## 🛠️ Tech stack
-
-- **Backend**: PHP 8.0+, PDO
-- **Database**: MySQL 5.7+ / MariaDB 10.3+
-- **Frontend**: Bootstrap 5.3, Chart.js 4, vanilla JS
-- **No build tools required** — Bootstrap and Chart.js are loaded from a CDN
-
----
-
-## 🧩 Extending it
-
-Some ideas to take this further as a college project:
-
-- 📧 Email-based password reset (PHPMailer + SMTP)
-- 🎲 Randomised question order per attempt
-- 🖼️ Image-based questions (upload to `uploads/`)
-- 🧮 Negative marking / weighted scoring
-- 🌐 i18n with `gettext`
-- 📤 Bulk import questions from CSV
-- 🤝 Per-course / per-department quiz tagging
-- 📡 REST API on top of the same DB for a future React/Vue frontend
-
-PRs welcome — see [Contributing](#contributing) below.
-
----
-
-## ❓ Troubleshooting
-
-**"Database connection failed"**
-→ Check `config/config.php` host/user/password match your MySQL setup. Default XAMPP has user `root` with no password.
-
-**"Database unavailable" in production**
-→ Set `APP_DEBUG = false` in config to hide the error details (and check `error_log`).
-
-**"Invalid or expired CSRF token"**
-→ Your session likely expired. Reload the form. If it persists, check that `session.save_path` is writable.
-
-**Want to reset everything?**
-→ In phpMyAdmin: drop the `online_exam_system` database, then re-run `install.php`.
-
----
-
-## 🤝 Contributing
-
-This codebase is intentionally readable and minimal — perfect for college students who want to learn PHP fundamentals and contribute back.
-
-1. Fork the repo
-2. Create a feature branch (`git checkout -b feat/awesome-thing`)
-3. Commit (`git commit -m 'feat: add awesome thing'`)
-4. Push (`git push origin feat/awesome-thing`)
-5. Open a Pull Request
-
-Issues, bug reports, and feature requests are all welcome.
-
----
-
-## 📜 License
-
-[MIT](LICENSE) — use it freely in your projects (yes, including your college submission). Attribution appreciated but not required.
-
----
-
-## 💬 Credits
-
-Built with ❤️ for students who deserve a clean starting point — not a 2015-era PHP tutorial.
-
-If this helped your project, consider giving the repo a ⭐ on GitHub!
-
----
-
-## 🌐 Connect with the developer
-
-[![LinkedIn](https://img.shields.io/badge/LinkedIn-Aashana-0A66C2?logo=linkedin&logoColor=white&style=for-the-badge)](https://in.linkedin.com/in/aashana1012)
-[![GitHub](https://img.shields.io/badge/GitHub-aashishbharti04-181717?logo=github&logoColor=white&style=for-the-badge)](https://github.com/aashishbharti04)
-[![YouTube](https://img.shields.io/badge/YouTube-@CodeWithAsur-FF0000?logo=youtube&logoColor=white&style=for-the-badge)](https://www.youtube.com/@CodeWithAsur)
-[![Instagram](https://img.shields.io/badge/Instagram-@asurwave1012-E4405F?logo=instagram&logoColor=white&style=for-the-badge)](https://www.instagram.com/asurwave1012)
-[![Gmail](https://img.shields.io/badge/Email-aashish@marketdoctorsonline.com-EA4335?logo=gmail&logoColor=white&style=for-the-badge)](mailto:aashish@marketdoctorsonline.com)
-
-📺 **Subscribe to [@CodeWithAsur](https://www.youtube.com/@CodeWithAsur)** for more PHP / full-stack web-dev tutorials and project walkthroughs!
-
----
-
-<div align="center">
-
-**© 2026 Online Exam System · Crafted by [Aashish Bharti](https://github.com/aashishbharti04)** &middot; Licensed under [MIT](LICENSE)
-
-*All rights reserved.*
-
-</div>
+- **Institution:** DY Patil Polytechnic, Ambi (institution branding and logo belong to DY Patil Polytechnic, Ambi).
+- **Developed by:** Kunal Petare

@@ -25,6 +25,8 @@ if (!defined('APP_ACADEMIC_YEAR')) define('APP_ACADEMIC_YEAR', '2025-26');
 if (!defined('APP_COURSE_CODE'))  define('APP_COURSE_CODE', '316313');
 if (!defined('APP_SUBJECT_NAME')) define('APP_SUBJECT_NAME', 'Emerging Trends in Computer Engineering and Information Technology');
 if (!defined('APP_TAGLINE'))      define('APP_TAGLINE', 'Online Examination Management System — DY Patil Polytechnic, Ambi');
+if (!defined('APP_DEVELOPER'))    define('APP_DEVELOPER', 'Kunal Petare');
+if (!defined('APP_VERSION'))      define('APP_VERSION', '1.0.0');
 if (!defined('APP_TIMEZONE'))     define('APP_TIMEZONE', 'Asia/Kolkata');
 if (!defined('APP_DEBUG'))        define('APP_DEBUG', false); // override to true in config.local.php for dev only
 if (!defined('APP_FORCE_HTTPS'))  define('APP_FORCE_HTTPS', false); // enable in production behind TLS

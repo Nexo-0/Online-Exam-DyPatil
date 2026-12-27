@@ -36,13 +36,25 @@ if ($attemptId <= 0 || $quizId <= 0 || $questionId <= 0 || $optionId <= 0) {
 }
 
 $pdo = db();
-$aStmt = $pdo->prepare("SELECT id, deadline_at FROM attempts WHERE id = ? AND user_id = ? AND quiz_id = ? AND status = 'in_progress' LIMIT 1");
+$aStmt = $pdo->prepare('SELECT id, status, deadline_at FROM attempts WHERE id = ? AND user_id = ? AND quiz_id = ? LIMIT 1');
 $aStmt->execute([$attemptId, $me['id'], $quizId]);
 $att = $aStmt->fetch();
 
 if (!$att) {
     http_response_code(403);
     echo json_encode(['ok' => false, 'error' => 'Attempt is no longer active']);
+    exit;
+}
+
+if ($att['status'] !== 'in_progress') {
+    http_response_code(409);
+    echo json_encode([
+        'ok'           => false,
+        'finalized'    => true,
+        'status'       => (string) $att['status'],
+        'redirect_url' => base_url('result.php?id=' . $attemptId),
+        'error'        => 'Attempt has already been finalized',
+    ]);
     exit;
 }
 

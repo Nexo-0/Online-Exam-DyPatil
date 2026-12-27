@@ -203,6 +203,12 @@ $pageTitle = $quiz['title'];
 include __DIR__ . '/includes/header.php';
 ?>
 <div class="container py-3">
+  <?php if ($requireFs): ?>
+    <div id="fsPromptBar" class="alert alert-warning py-2 px-3 mb-3 d-none d-flex flex-wrap justify-content-between align-items-center gap-2 small">
+      <span><i class="bi bi-arrows-fullscreen me-1"></i> This examination requests fullscreen mode. Click to enter fullscreen (exiting fullscreen may count as a violation).</span>
+      <button type="button" id="fsPromptEnterBtn" class="btn btn-sm btn-charcoal">Enter Fullscreen</button>
+    </div>
+  <?php endif; ?>
   <!-- Minimal Fixed Status Header -->
   <div class="card p-3 mb-3">
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
@@ -210,7 +216,7 @@ include __DIR__ . '/includes/header.php';
         <div class="fw-bold"><?= e($quiz['title']) ?></div>
         <div class="small text-muted d-flex flex-wrap gap-3 mt-1">
           <span id="answeredProgress" class="tabular-nums"><?= count($savedAnswers) ?> / <?= $totalQ ?> answered</span>
-          <span id="autosaveStatus"><i class="bi bi-cloud-check text-success"></i> Saved</span>
+          <span id="autosaveStatus" data-saved-count="<?= count($savedAnswers) ?>"><?= count($savedAnswers) > 0 ? '<i class="bi bi-cloud-check text-success"></i> ' . count($savedAnswers) . ' restored' : '<i class="bi bi-cloud text-muted"></i> Not yet saved' ?></span>
           <span>Interruptions: <strong id="interruptionCount" class="tabular-nums"><?= $initialInterruptions ?></strong><?= $maxSwitches > 0 ? '/' . $maxSwitches : '' ?></span>
         </div>
       </div>
@@ -220,7 +226,7 @@ include __DIR__ . '/includes/header.php';
         </button>
         <div id="examTimer" class="exam-timer text-center" data-seconds="<?= (int) $remainingSec ?>" role="timer" aria-live="off">
           <div style="font-size:0.62rem;letter-spacing:0.08em;opacity:0.8;text-transform:uppercase">Time Left</div>
-          <span class="fs-4 fw-bold" data-display>--:--</span>
+          <span class="fs-4 fw-bold" data-display>Loading…</span>
         </div>
       </div>
     </div>

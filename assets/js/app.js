@@ -26,7 +26,15 @@
     });
   }
 
-  // ---------- Distraction-Free 250-MCQ Lab Examination Engine ----------
+  // Unique client event identifier for server-side idempotent deduplication
+  const genEventId = () => {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+      return window.crypto.randomUUID();
+    }
+    return 'ev-' + Date.now() + '-' + Math.random().toString(36).slice(2, 12);
+  };
+
+  // ---------- Distraction-Free Lab Examination Engine (No CDN Dependency) ----------
   const timerEl = document.getElementById('examTimer');
   const form = document.getElementById('examForm');
   if (timerEl && form) {
@@ -42,12 +50,13 @@
     const singleMode = form.dataset.singleMode === '1';
 
     let remaining = parseInt(timerEl.dataset.seconds || '0', 10);
-    let interruptionCount = parseInt(form.dataset.initialInterruptions || '0', 10);
     let isSubmitting = false;
+    let isFinalized = false;
     let currentIndex = 0;
 
-    // In-memory retry queue for transient network hiccups
+    // Retry queues for transient network hiccups
     const pendingSaves = new Map();
+    const pendingNetEvents = [];
     let flushing = false;
 
     const saveStatusEl = document.getElementById('autosaveStatus');
@@ -57,18 +66,59 @@
     const submitModalEl = document.getElementById('submitConfirmModal');
     const submitSummaryEl = document.getElementById('submitSummaryText');
 
-    const warningModal = (warningModalEl && window.bootstrap) ? new window.bootstrap.Modal(warningModalEl) : null;
-    const submitModal = (submitModalEl && window.bootstrap) ? new window.bootstrap.Modal(submitModalEl) : null;
+    // Lazy modal instances so app.js NEVER depends on Bootstrap CDN loading first
+    let warningModalInst = null;
+    let submitModalInst = null;
+    const getWarningModal = () => {
+      if (!warningModalInst && warningModalEl && window.bootstrap?.Modal) {
+        warningModalInst = new window.bootstrap.Modal(warningModalEl);
+      }
+      return warningModalInst;
+    };
+    const getSubmitModal = () => {
+      if (!submitModalInst && submitModalEl && window.bootstrap?.Modal) {
+        submitModalInst = new window.bootstrap.Modal(submitModalEl);
+      }
+      return submitModalInst;
+    };
+
+    const showWarningNotice = (text) => {
+      if (policy === 'log' || isFinalized) return;
+      const modal = getWarningModal();
+      if (modal && warningTextEl) {
+        warningTextEl.textContent = text;
+        modal.show();
+        return;
+      }
+      // Offline / CDN-unavailable fallback banner (never loses the warning!)
+      let bar = document.getElementById('integrityFallbackBar');
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.id = 'integrityFallbackBar';
+        bar.className = 'alert alert-warning py-2 small container mt-2';
+        bar.setAttribute('role', 'alert');
+        form.parentElement?.insertBefore(bar, form);
+      }
+      bar.textContent = text;
+    };
 
     const setSaveStatus = (html) => {
       if (saveStatusEl) saveStatusEl.innerHTML = html;
     };
 
-    const submitExam = (reason) => {
-      if (isSubmitting) return;
+    const redirectToResult = (url) => {
+      if (isFinalized) return;
+      isFinalized = true;
       isSubmitting = true;
       form.dataset.submitting = '1';
-      if (reason) {
+      window.location.replace(url);
+    };
+
+    const submitExam = (reason) => {
+      if (isSubmitting || isFinalized) return;
+      isSubmitting = true;
+      form.dataset.submitting = '1';
+      if (reason === 'time_expired') {
         const flag = document.createElement('input');
         flag.type = 'hidden';
         flag.name = 'auto_submit_reason';
@@ -103,54 +153,59 @@
       b.addEventListener('click', () => showQuestion(parseInt(b.dataset.jumpIndex || '0', 10)));
     });
 
-    // Keyboard navigation (Left/Right arrow keys when not inside text inputs)
     document.addEventListener('keydown', (e) => {
       if (!singleMode) return;
       if (e.altKey && e.key === 'ArrowRight') showQuestion(currentIndex + 1);
       if (e.altKey && e.key === 'ArrowLeft') showQuestion(currentIndex - 1);
     });
 
-    // Final submission modal
+    // Final submission modal (with offline/no-CDN confirm fallback)
     const openSubmitBtn = document.getElementById('openSubmitModalBtn');
     const confirmSubmitBtn = document.getElementById('confirmFinalSubmitBtn');
-    if (openSubmitBtn && submitModal) {
+    if (openSubmitBtn) {
       openSubmitBtn.addEventListener('click', () => {
         const answered = document.querySelectorAll('.question-card.answered').length;
         const left = Math.max(0, totalQuestions - answered);
-        if (submitSummaryEl) {
+        const modal = getSubmitModal();
+        if (modal && submitSummaryEl) {
           submitSummaryEl.innerHTML = `You have answered <strong>${answered}</strong> of <strong>${totalQuestions}</strong> questions.`
             + (left > 0 ? ` <span class="text-danger fw-semibold">${left} unanswered.</span>` : ' All questions answered.');
+          modal.show();
+        } else if (window.confirm(`Submit examination now? Answered ${answered} of ${totalQuestions} (${left} unanswered).`)) {
+          submitExam('');
         }
-        submitModal.show();
       });
     }
     if (confirmSubmitBtn) {
       confirmSubmitBtn.addEventListener('click', () => submitExam(''));
     }
 
-    // Server-authoritative display countdown (real deadline is enforced on PHP server)
-    const tick = () => {
-      const m = String(Math.floor(Math.max(0, remaining) / 60)).padStart(2, '0');
-      const s = String(Math.max(0, remaining) % 60).padStart(2, '0');
-      if (display) display.textContent = `${m}:${s}`;
-      if (remaining <= 60) {
-        timerEl.classList.remove('warning');
-        timerEl.classList.add('danger');
-      } else if (remaining <= 180) {
-        timerEl.classList.add('warning');
-      }
-      if (remaining <= 0) {
-        clearInterval(timerInt);
-        submitExam('time_expired');
-      }
-      remaining--;
-    };
-    tick();
-    const timerInt = setInterval(tick, 1000);
+    // Display countdown from server-authoritative `data-seconds` loaded in HTML
+    let timerInt = null;
+    if (Number.isFinite(remaining) && remaining > 0) {
+      const tick = () => {
+        const m = String(Math.floor(Math.max(0, remaining) / 60)).padStart(2, '0');
+        const s = String(Math.max(0, remaining) % 60).padStart(2, '0');
+        if (display) display.textContent = `${m}:${s}`;
+        if (remaining <= 60) {
+          timerEl.classList.remove('warning');
+          timerEl.classList.add('danger');
+        } else if (remaining <= 180) {
+          timerEl.classList.add('warning');
+        }
+        if (remaining <= 0) {
+          clearInterval(timerInt);
+          submitExam('time_expired');
+        }
+        remaining--;
+      };
+      tick();
+      timerInt = setInterval(tick, 1000);
+    }
 
     // Autosave with retry queue
     const flushSaves = () => {
-      if (flushing || pendingSaves.size === 0 || !autosaveUrl || attemptId <= 0) return;
+      if (isFinalized || flushing || pendingSaves.size === 0 || !autosaveUrl || attemptId <= 0) return;
       flushing = true;
       const [qid, oid] = pendingSaves.entries().next().value;
       setSaveStatus('<i class="bi bi-arrow-repeat"></i> Saving…');
@@ -172,6 +227,10 @@
         .then((r) => r.json().then((d) => ({ status: r.status, data: d })))
         .then(({ data }) => {
           flushing = false;
+          if (data.finalized && data.redirect_url) {
+            redirectToResult(data.redirect_url);
+            return;
+          }
           if (data.expired) {
             submitExam('time_expired');
             return;
@@ -203,6 +262,7 @@
 
     form.querySelectorAll('input[type="radio"][data-qid]').forEach((radio) => {
       radio.addEventListener('change', () => {
+        if (isFinalized) return;
         const qid = radio.dataset.qid;
         const oid = radio.value;
         document.getElementById('q-' + qid)?.classList.add('answered');
@@ -213,27 +273,27 @@
       });
     });
 
-    // Interruption Monitoring (honest browser-level events)
-    let lastLogAt = 0;
-    const logInterruption = (eventType, details) => {
-      if (isSubmitting || !interruptUrl || attemptId <= 0) return;
-      const now = Date.now();
-      if (now - lastLogAt < 1200 && eventType !== 'session_terminated') return;
-      lastLogAt = now;
+    // Server-authoritative event reporting (client NEVER self-increments badge!)
+    const eventLabels = {
+      visibility_hidden: 'Tab switch / hidden window detected',
+      window_blur: 'Examination window lost focus',
+      fullscreen_exit: 'Fullscreen mode exited',
+      page_reload: 'Examination page reload recorded',
+    };
 
-      interruptionCount++;
-      if (switchBadgeEl) switchBadgeEl.textContent = String(interruptionCount);
-
+    const sendEvent = (eventType, details, useBeacon = false, eventId = null) => {
+      if (isFinalized || !interruptUrl || attemptId <= 0) return;
       const payload = new URLSearchParams({
         csrf_token: csrf,
         attempt_id: String(attemptId),
         quiz_id: String(quizId),
         event_type: eventType,
+        client_event_id: eventId || genEventId(),
         details: details || '',
         client_time: new Date().toISOString(),
       });
 
-      if (eventType === 'session_terminated' && navigator.sendBeacon) {
+      if (useBeacon && navigator.sendBeacon) {
         navigator.sendBeacon(interruptUrl, payload);
         return;
       }
@@ -244,70 +304,106 @@
         body: payload,
         credentials: 'same-origin',
         keepalive: true,
-      }).catch(() => {});
+      })
+        .then((r) => r.json())
+        .then((data) => {
+          if (!data || !data.ok) return;
+          if (typeof data.count === 'number' && switchBadgeEl) {
+            switchBadgeEl.textContent = String(data.count);
+          }
+          if (data.auto_submitted && data.redirect_url) {
+            redirectToResult(data.redirect_url);
+            return;
+          }
+          if (data.already_closed && data.redirect_url) {
+            redirectToResult(data.redirect_url);
+            return;
+          }
+          if (data.warn && data.counted) {
+            const limitText = maxSwitches > 0 ? ` (${data.count} of ${maxSwitches})` : ` (Total: ${data.count})`;
+            showWarningNotice(`${eventLabels[eventType] || 'Interruption recorded'}${limitText}. Your saved answers are intact. This event has been logged.`);
+          }
+        })
+        .catch(() => {
+          if (eventType === 'network_offline') {
+            pendingNetEvents.push({ eventType, details, eventId: payload.get('client_event_id') });
+          }
+        });
+    };
 
-      const labels = {
-        visibility_hidden: 'Tab switch / hidden window detected',
-        window_blur: 'Examination window lost focus',
-        fullscreen_exit: 'Fullscreen mode exited',
-      };
-      if (policy === 'auto_submit' && maxSwitches > 0 && interruptionCount >= maxSwitches) {
-        submitExam('interruption_limit');
-        return;
-      }
-      if (policy !== 'log' && warningModal && warningTextEl) {
-        const limitText = maxSwitches > 0 ? ` (${interruptionCount} of ${maxSwitches})` : ` (Total: ${interruptionCount})`;
-        warningTextEl.textContent = `${labels[eventType] || 'Interruption recorded'}${limitText}. Your saved answers are intact. This event has been logged.`;
-        warningModal.show();
+    const flushNetEvents = () => {
+      while (pendingNetEvents.length > 0 && !isFinalized) {
+        const ev = pendingNetEvents.shift();
+        sendEvent(ev.eventType, ev.details, false, ev.eventId);
       }
     };
 
+    let lastClientDepAt = 0;
+    const reportDeparture = (eventType, details, useBeacon = false) => {
+      if (isSubmitting || isFinalized) return;
+      const now = Date.now();
+      // Coalesce simultaneous browser blur + visibilitychange + pagehide into one request
+      if (!useBeacon && now - lastClientDepAt < 900) return;
+      lastClientDepAt = now;
+      sendEvent(eventType, details, useBeacon);
+    };
+
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) logInterruption('visibility_hidden', 'Document hidden or tab switched');
+      if (document.hidden) reportDeparture('visibility_hidden', 'Document hidden or tab switched');
     });
     window.addEventListener('blur', () => {
       setTimeout(() => {
-        if (!document.hasFocus() && !document.hidden) logInterruption('window_blur', 'Browser lost focus');
+        if (!document.hasFocus() && !document.hidden) reportDeparture('window_blur', 'Browser lost focus');
       }, 250);
     });
     window.addEventListener('focus', () => {
-      if (interruptUrl && attemptId > 0 && !isSubmitting) {
-        const p = new URLSearchParams({ csrf_token: csrf, attempt_id: String(attemptId), quiz_id: String(quizId), event_type: 'window_focus', details: 'Returned to examination window', client_time: new Date().toISOString() });
-        fetch(interruptUrl, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-CSRF-Token': csrf }, body: p, credentials: 'same-origin', keepalive: true }).catch(() => {});
-      }
+      if (!isSubmitting && !isFinalized) sendEvent('window_focus', 'Returned to examination window');
     });
     window.addEventListener('offline', () => {
       setSaveStatus('<span class="text-danger"><i class="bi bi-wifi-off"></i> Offline — queued</span>');
+      sendEvent('network_offline', 'Network connection lost', false, genEventId());
     });
     window.addEventListener('online', () => {
+      flushNetEvents();
+      sendEvent('network_online', 'Network connection restored');
       flushSaves();
-      if (interruptUrl && attemptId > 0 && !isSubmitting) {
-        const p = new URLSearchParams({ csrf_token: csrf, attempt_id: String(attemptId), quiz_id: String(quizId), event_type: 'network_online', details: 'Network connection restored', client_time: new Date().toISOString() });
-        fetch(interruptUrl, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-CSRF-Token': csrf }, body: p, credentials: 'same-origin', keepalive: true }).catch(() => {});
+    });
+    const fsPromptBar = document.getElementById('fsPromptBar');
+    const requireFs = form.dataset.requireFullscreen === '1';
+    const syncFsPrompt = () => {
+      if (!fsPromptBar || !requireFs) return;
+      if (document.fullscreenElement) {
+        fsPromptBar.classList.add('d-none');
+      } else {
+        fsPromptBar.classList.remove('d-none');
+      }
+    };
+    syncFsPrompt();
+    document.addEventListener('fullscreenchange', () => {
+      syncFsPrompt();
+      if (!document.fullscreenElement && !isSubmitting && !isFinalized) {
+        sendEvent('fullscreen_exit', 'Exited fullscreen');
       }
     });
+    const reqFs = () => document.documentElement.requestFullscreen?.().then(syncFsPrompt).catch(() => {});
+    document.getElementById('enterFullscreenBtn')?.addEventListener('click', reqFs);
+    document.getElementById('fsPromptEnterBtn')?.addEventListener('click', reqFs);
+
     // Detect browser reload during an active attempt
     try {
       const navEntry = performance.getEntriesByType?.('navigation')?.[0];
       if (navEntry && navEntry.type === 'reload' && interruptUrl && attemptId > 0) {
-        const p = new URLSearchParams({ csrf_token: csrf, attempt_id: String(attemptId), quiz_id: String(quizId), event_type: 'page_reload', details: 'Examination page reloaded', client_time: new Date().toISOString() });
-        fetch(interruptUrl, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-CSRF-Token': csrf }, body: p, credentials: 'same-origin', keepalive: true }).catch(() => {});
+        sendEvent('page_reload', 'Examination page reloaded');
       }
     } catch (_) {}
-    document.addEventListener('fullscreenchange', () => {
-      if (!document.fullscreenElement && !isSubmitting) logInterruption('fullscreen_exit', 'Exited fullscreen');
-    });
-    document.getElementById('enterFullscreenBtn')?.addEventListener('click', () => {
-      document.documentElement.requestFullscreen?.().catch(() => {});
-    });
 
     window.addEventListener('pagehide', () => {
-      if (!isSubmitting && !form.dataset.submitting) {
-        logInterruption('session_terminated', 'Page closed or navigated away');
+      if (!isSubmitting && !isFinalized && !form.dataset.submitting) {
+        reportDeparture('session_terminated', 'Page closed or navigated away', true);
       }
     });
     window.addEventListener('beforeunload', (e) => {
-      if (!isSubmitting && !form.dataset.submitting) {
+      if (!isSubmitting && !isFinalized && !form.dataset.submitting) {
         e.preventDefault();
         e.returnValue = '';
       }
@@ -316,6 +412,9 @@
       isSubmitting = true;
       form.dataset.submitting = '1';
     });
+
+    // Mark exam listeners initialized immediately (before any external CDN completes)
+    form.dataset.ready = '1';
   }
 
   // ---------- Confirm Destructive Actions ----------

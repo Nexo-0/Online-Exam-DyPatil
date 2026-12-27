@@ -200,7 +200,7 @@ if ($action === 'new' || $action === 'edit') {
     $isPolicyImmutable = $editing && ((int) $editing['is_published'] === 1 || ($hasPolicyLock && !empty($editing['policy_locked'])) || $attemptCountEdit > 0);
     $subjectsList = $pdo->query('SELECT id, course_code, name FROM subjects WHERE is_active = 1 ORDER BY course_code ASC')->fetchAll();
 
-    // Starting form values — independent per exam (no silent global override at runtime!)
+    // Starting form values — NO hardcoded default passing marks!
     $vals = $editing ?: [
         'subject_id'               => 0,
         'title'                    => '',
@@ -210,7 +210,8 @@ if ($action === 'new' || $action === 'edit') {
         'intro'                    => '',
         'instructions'             => '',
         'duration_minutes'         => '',
-        'passing_percent'          => 40,
+        'passing_marks'            => '',
+        'passing_percent'          => 0,
         'is_published'             => 0,
         'is_archived'              => 0,
         'expected_question_count'  => 50,
@@ -219,8 +220,8 @@ if ($action === 'new' || $action === 'edit') {
         'negative_marking_value'   => 0.00,
         'selection_method'         => 'manual',
         'max_tab_switches'         => 3,
-        'integrity_policy'         => 'warn',
-        'require_fullscreen'       => 0,
+        'integrity_policy'         => 'auto_submit',
+        'require_fullscreen'       => 1,
         'max_attempts'             => 1,
         'allow_retake_requests'    => 1,
         'starts_at'                => null,
@@ -258,7 +259,7 @@ if ($action === 'new' || $action === 'edit') {
         if ($isPolicyImmutable) {
             // Strictly preserve ALL policy fields server-side when published / locked!
             $policyFields = [
-                'duration_minutes', 'passing_percent', 'expected_question_count', 'marks_per_question',
+                'duration_minutes', 'passing_marks', 'passing_percent', 'expected_question_count', 'marks_per_question',
                 'negative_marking_enabled', 'negative_marking_value', 'selection_method',
                 'max_tab_switches', 'integrity_policy', 'require_fullscreen', 'max_attempts',
                 'allow_retake_requests', 'starts_at', 'ends_at', 'is_published',
@@ -280,20 +281,34 @@ if ($action === 'new' || $action === 'edit') {
                 $vals['duration_minutes'] = $durVal;
             }
 
-            $passVal = (int) ($_POST['passing_percent'] ?? 40);
-            if ($passVal < 0 || $passVal > 100) {
-                $errors[] = 'Passing percentage must be between 0 and 100.';
-            }
-            $vals['passing_percent'] = max(0, min(100, $passVal));
-
             $vals['expected_question_count']  = max(1, min(1000, (int) ($_POST['expected_question_count'] ?? 50)));
             $vals['marks_per_question']       = max(0.25, min(100.0, (float) ($_POST['marks_per_question'] ?? 1)));
+            $totalMarksCalc                   = round($vals['expected_question_count'] * $vals['marks_per_question'], 2);
+
+            // Absolute passing marks — NO hardcoded default! Required for new exams.
+            $pmRaw = trim((string) ($_POST['passing_marks'] ?? ''));
+            $isLegacyPctOnly = ($editing && $editing['passing_marks'] === null && $pmRaw === '');
+            if ($isLegacyPctOnly) {
+                $vals['passing_marks']   = null;
+                $vals['passing_percent'] = (int) $editing['passing_percent'];
+            } elseif ($pmRaw === '' || !is_numeric($pmRaw)) {
+                $errors[] = 'Please enter passing marks explicitly (0 to ' . format_score($totalMarksCalc) . ').';
+                $vals['passing_marks'] = $pmRaw;
+            } else {
+                $pmVal = round((float) $pmRaw, 2);
+                if ($pmVal < 0 || $pmVal > $totalMarksCalc) {
+                    $errors[] = 'Passing marks must be between 0 and total marks (' . format_score($totalMarksCalc) . ').';
+                }
+                $vals['passing_marks']   = $pmVal;
+                $vals['passing_percent'] = $totalMarksCalc > 0 ? (int) round(($pmVal * 100.0) / $totalMarksCalc) : 0;
+            }
+
             $vals['negative_marking_enabled'] = isset($_POST['negative_marking_enabled']) ? 1 : 0;
             $vals['negative_marking_value']   = $vals['negative_marking_enabled'] ? max(0.0, min(50.0, (float) ($_POST['negative_marking_value'] ?? 0))) : 0.0;
             $vals['selection_method']         = in_array($_POST['selection_method'] ?? '', ['manual', 'balanced_auto'], true) ? $_POST['selection_method'] : 'manual';
             $vals['max_attempts']             = max(0, min(50, (int) ($_POST['max_attempts'] ?? 1)));
             $vals['max_tab_switches']         = max(0, min(50, (int) ($_POST['max_tab_switches'] ?? 3)));
-            $vals['integrity_policy']         = in_array($_POST['integrity_policy'] ?? '', ['log', 'warn', 'flag', 'auto_submit'], true) ? $_POST['integrity_policy'] : 'warn';
+            $vals['integrity_policy']         = in_array($_POST['integrity_policy'] ?? '', ['log', 'warn', 'flag', 'auto_submit'], true) ? $_POST['integrity_policy'] : 'auto_submit';
             $vals['require_fullscreen']       = isset($_POST['require_fullscreen']) ? 1 : 0;
             $vals['allow_retake_requests']    = isset($_POST['allow_retake_requests']) ? 1 : 0;
             $vals['starts_at']                = from_dt_local($_POST['starts_at'] ?? '');
@@ -332,7 +347,7 @@ if ($action === 'new' || $action === 'edit') {
             if ($editing) {
                 $lockAfter = ($isPolicyImmutable || (int) $vals['is_published'] === 1) ? 1 : 0;
                 $stmt = $pdo->prepare('
-                    UPDATE quizzes SET title=?, tag=?, intro=?, instructions=?, duration_minutes=?, passing_percent=?,
+                    UPDATE quizzes SET title=?, tag=?, intro=?, instructions=?, duration_minutes=?, passing_marks=?, passing_percent=?,
                            is_published=?, expected_question_count=?, marks_per_question=?,
                            negative_marking_enabled=?, negative_marking_value=?, selection_method=?,
                            max_tab_switches=?, integrity_policy=?, require_fullscreen=?, max_attempts=?,
@@ -343,7 +358,9 @@ if ($action === 'new' || $action === 'edit') {
                 ');
                 $stmt->execute([
                     $vals['title'], $vals['tag'] ?: null, $vals['intro'] ?: null,
-                    $vals['instructions'] ?: null, $vals['duration_minutes'], (int) $vals['passing_percent'],
+                    $vals['instructions'] ?: null, $vals['duration_minutes'],
+                    $vals['passing_marks'] !== null && $vals['passing_marks'] !== '' ? (float) $vals['passing_marks'] : null,
+                    (int) $vals['passing_percent'],
                     (int) $vals['is_published'], (int) $vals['expected_question_count'], (float) $vals['marks_per_question'],
                     (int) $vals['negative_marking_enabled'], (float) $vals['negative_marking_value'], $vals['selection_method'],
                     (int) $vals['max_tab_switches'], $vals['integrity_policy'], (int) $vals['require_fullscreen'],
@@ -356,16 +373,17 @@ if ($action === 'new' || $action === 'edit') {
                 redirect('admin/quizzes.php');
             } else {
                 $stmt = $pdo->prepare('
-                    INSERT INTO quizzes (subject_id, course_code, title, tag, subject, intro, instructions, duration_minutes, passing_percent,
+                    INSERT INTO quizzes (subject_id, course_code, title, tag, subject, intro, instructions, duration_minutes, passing_marks, passing_percent,
                                          is_published, policy_locked, is_archived, expected_question_count, marks_per_question,
                                          negative_marking_enabled, negative_marking_value, selection_method,
                                          max_tab_switches, integrity_policy, require_fullscreen, max_attempts,
                                          allow_retake_requests, starts_at, ends_at, created_by)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ');
                 $stmt->execute([
                     $vals['subject_id'], $vals['course_code'], $vals['title'], $vals['tag'] ?: null, $vals['subject'] ?: null,
-                    $vals['intro'] ?: null, $vals['instructions'] ?: null, $vals['duration_minutes'], (int) $vals['passing_percent'],
+                    $vals['intro'] ?: null, $vals['instructions'] ?: null, $vals['duration_minutes'],
+                    (float) $vals['passing_marks'], (int) $vals['passing_percent'],
                     (int) $vals['is_published'], (int) $vals['is_published'], 0,
                     (int) $vals['expected_question_count'], (float) $vals['marks_per_question'],
                     (int) $vals['negative_marking_enabled'], (float) $vals['negative_marking_value'], $vals['selection_method'],
@@ -457,21 +475,26 @@ if ($action === 'new' || $action === 'edit') {
           <h6 class="fw-bold text-maroon mb-3">2. Examination Policies (Configured Per Exam)</h6>
           <div class="row g-3 mb-4">
             <div class="col-md-3">
-              <label class="form-label">Passing Percentage (%) *</label>
-              <input type="number" class="form-control" name="passing_percent" min="0" max="100" required value="<?= (int) $vals['passing_percent'] ?>" <?= $dis ?>>
+              <label class="form-label">Number of Questions *</label>
+              <input type="number" class="form-control" name="expected_question_count" id="qCountInput" min="1" max="1000" required value="<?= (int) ($vals['expected_question_count'] ?? 50) ?>" <?= $dis ?>>
+            </div>
+            <div class="col-md-3">
+              <label class="form-label">Marks per Question *</label>
+              <input type="number" step="0.25" class="form-control" name="marks_per_question" id="marksPerQInput" min="0.25" max="100" required value="<?= e(format_score($vals['marks_per_question'] ?? 1)) ?>" <?= $dis ?>>
+            </div>
+            <div class="col-md-3">
+              <label class="form-label">Passing Marks *</label>
+              <?php $pmValStr = ($vals['passing_marks'] !== null && $vals['passing_marks'] !== '') ? format_score($vals['passing_marks']) : ''; ?>
+              <input type="number" step="0.25" class="form-control" name="passing_marks" id="passingMarksInput" min="0" <?= $editing && $editing['passing_marks'] === null ? '' : 'required' ?> value="<?= e($pmValStr) ?>" placeholder="Enter marks" <?= $dis ?>>
+              <div class="form-text" id="totalMarksHint">
+                <?php $tCalc = round((int) ($vals['expected_question_count'] ?? 50) * (float) ($vals['marks_per_question'] ?? 1), 2); ?>
+                Total Marks: <strong><?= e(format_score($tCalc)) ?></strong><?= ($editing && $editing['passing_marks'] === null) ? ' · Legacy: ' . (int) $editing['passing_percent'] . '%' : '' ?>
+              </div>
             </div>
             <div class="col-md-3">
               <label class="form-label">Duration (minutes)</label>
               <input type="number" class="form-control" name="duration_minutes" min="<?= $hardMinDur ?>" max="<?= $hardMaxDur ?>" value="<?= $vals['duration_minutes'] !== null && $vals['duration_minutes'] !== '' ? (int) $vals['duration_minutes'] : '' ?>" placeholder="Undecided" <?= $dis ?>>
               <div class="form-text">Bounds: <?= $hardMinDur ?>–<?= $hardMaxDur ?> min. Required before publish.</div>
-            </div>
-            <div class="col-md-3">
-              <label class="form-label">Number of Questions *</label>
-              <input type="number" class="form-control" name="expected_question_count" min="1" max="1000" required value="<?= (int) ($vals['expected_question_count'] ?? 50) ?>" <?= $dis ?>>
-            </div>
-            <div class="col-md-3">
-              <label class="form-label">Marks per Question *</label>
-              <input type="number" step="0.25" class="form-control" name="marks_per_question" min="0.25" max="100" required value="<?= e(format_score($vals['marks_per_question'] ?? 1)) ?>" <?= $dis ?>>
             </div>
             <div class="col-md-3">
               <label class="form-label">Negative Marking</label>
@@ -522,7 +545,7 @@ if ($action === 'new' || $action === 'edit') {
               </div>
               <div class="form-check">
                 <input class="form-check-input" type="checkbox" name="require_fullscreen" id="fsChk" <?= !empty($vals['require_fullscreen']) ? 'checked' : '' ?> <?= $dis ?>>
-                <label class="form-check-label small" for="fsChk">Recommend fullscreen mode</label>
+                <label class="form-check-label small" for="fsChk">Request fullscreen mode</label>
               </div>
               <div class="form-check">
                 <input class="form-check-input" type="checkbox" name="is_published" id="pubChk" <?= !empty($vals['is_published']) ? 'checked' : '' ?> <?= $dis ?>>
@@ -538,6 +561,22 @@ if ($action === 'new' || $action === 'edit') {
         </form>
       </div>
     </div>
+    <script>
+    (() => {
+      const qEl = document.getElementById('qCountInput');
+      const mEl = document.getElementById('marksPerQInput');
+      const pmEl = document.getElementById('passingMarksInput');
+      const hint = document.getElementById('totalMarksHint');
+      if (!qEl || !mEl || !hint) return;
+      const syncTotal = () => {
+        const total = Math.round(((parseFloat(qEl.value) || 0) * (parseFloat(mEl.value) || 0)) * 100) / 100;
+        hint.innerHTML = 'Total Marks: <strong>' + total + '</strong>';
+        if (pmEl) pmEl.max = String(total);
+      };
+      qEl.addEventListener('input', syncTotal);
+      mEl.addEventListener('input', syncTotal);
+    })();
+    </script>
     <?php include __DIR__ . '/../includes/footer.php';
     return;
 }
@@ -582,7 +621,7 @@ include __DIR__ . '/_nav.php';
               <th class="text-center">Questions</th>
               <th class="text-center">Attempts</th>
               <th class="text-center">Duration</th>
-              <th class="text-center">Pass %</th>
+              <th class="text-center">Passing</th>
               <th class="text-center">Status</th>
               <th class="text-end">Actions</th>
             </tr>
@@ -613,7 +652,15 @@ include __DIR__ . '/_nav.php';
                 <td class="text-center tabular-nums"><?= (int) $r['qcount'] ?>/<?= (int) ($r['expected_question_count'] ?? 50) ?></td>
                 <td class="text-center tabular-nums"><?= (int) $r['acount'] ?></td>
                 <td class="text-center tabular-nums"><?= !empty($r['duration_minutes']) ? (int) $r['duration_minutes'] . 'm' : '<span class="text-warning small">TBD</span>' ?></td>
-                <td class="text-center tabular-nums"><?= (int) $r['passing_percent'] ?>%</td>
+                <td class="text-center tabular-nums small">
+                  <?php if ($r['passing_marks'] !== null):
+                    $tM = (int) ($r['expected_question_count'] ?? 50) * (float) ($r['marks_per_question'] ?? 1);
+                  ?>
+                    <?= e(format_score($r['passing_marks'])) ?> / <?= e(format_score($tM)) ?>
+                  <?php else: ?>
+                    <?= (int) $r['passing_percent'] ?>% <span class="text-muted">(legacy)</span>
+                  <?php endif; ?>
+                </td>
                 <td class="text-center">
                   <?php if ($archived): ?>
                     <span class="badge bg-dark">Archived</span>

@@ -11,6 +11,7 @@ $isExamFocus = !empty($isExamFocus);
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="description" content="<?= e(APP_TAGLINE) ?>">
+<meta name="author" content="<?= e(APP_DEVELOPER) ?>">
 <meta name="theme-color" content="#8B1020">
 <title><?= e($pageTitle) ?> · <?= e(APP_NAME) ?></title>
 <link rel="icon" type="image/jpeg" href="<?= e(base_url('assets/img/DYPatilLogo.jpeg')) ?>">

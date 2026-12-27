@@ -33,6 +33,8 @@ $files = [
     __DIR__ . '/006_subject_question_banks.sql',
     __DIR__ . '/007_admin_cleanup.sql',
     __DIR__ . '/008_syllabus_scope.sql',
+    __DIR__ . '/009_interruption_idempotency.sql',
+    __DIR__ . '/010_passing_marks_and_subject_fix.sql',
 ];
 
 $recStmt = $pdo->prepare('INSERT IGNORE INTO schema_migrations (filename) VALUES (?)');

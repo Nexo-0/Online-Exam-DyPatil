@@ -32,6 +32,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'creat
     $durRaw    = trim((string) ($_POST['new_duration'] ?? ''));
     $duration  = $durRaw === '' ? null : max(1, min(480, (int) $durRaw));
     $marksPerQ = max(0.25, min(100.0, (float) ($_POST['new_marks'] ?? 1)));
+    $totalCalc = round($qCount * $marksPerQ, 2);
+    $pmRaw     = trim((string) ($_POST['new_passing_marks'] ?? ''));
     $negEn     = isset($_POST['new_neg_enabled']) ? 1 : 0;
     $negVal    = $negEn ? max(0.0, min(50.0, (float) ($_POST['new_neg_value'] ?? 0))) : 0.0;
     $selMethod = in_array($_POST['new_method'] ?? '', ['manual', 'balanced_auto'], true) ? $_POST['new_method'] : 'manual';
@@ -44,7 +46,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'creat
         $errors[] = 'Subject selection is mandatory when creating a new examination.';
     } elseif (mb_strlen($title) < 3) {
         $errors[] = 'Examination title must be at least 3 characters.';
+    } elseif ($pmRaw === '' || !is_numeric($pmRaw) || (float) $pmRaw < 0 || (float) $pmRaw > $totalCalc) {
+        $errors[] = 'Enter passing marks explicitly between 0 and ' . format_score($totalCalc) . '.';
     } else {
+        $pmVal = round((float) $pmRaw, 2);
+        $ppDerived = $totalCalc > 0 ? (int) round(($pmVal * 100.0) / $totalCalc) : 0;
         $rules = get_subject_syllabus_rules($pdo, $subId);
         $actSt = $pdo->prepare("SELECT unit, topic FROM master_questions WHERE subject_id = ? AND status = 'active'");
         $actSt->execute([$subId]);
@@ -58,15 +64,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'creat
             $errors[] = "Only {$eligibleCnt} syllabus-eligible active question(s) are currently available for {$subRow['course_code']}. Import more or adjust question count.";
         } else {
             $pdo->prepare("
-                INSERT INTO quizzes (subject_id, course_code, subject, title, duration_minutes, passing_percent,
+                INSERT INTO quizzes (subject_id, course_code, subject, title, duration_minutes, passing_marks, passing_percent,
                                      is_published, is_locked_snapshot, policy_locked, is_archived, expected_question_count,
                                      marks_per_question, negative_marking_enabled, negative_marking_value, selection_method,
-                                     max_tab_switches, integrity_policy, max_attempts, allow_retake_requests, created_by)
-                VALUES (?,?,?,?,?,?,0,0,0,0,?,?,?,?,?,?,?,?,1,?)
+                                     max_tab_switches, integrity_policy, require_fullscreen, max_attempts, allow_retake_requests, created_by)
+                VALUES (?,?,?,?,?,?,?,0,0,0,0,?,?,?,?,?,?,?,1,1,1,?)
             ")->execute([
-                $subId, $subRow['course_code'], $subRow['name'], $title, $duration, 40,
+                $subId, $subRow['course_code'], $subRow['name'], $title, $duration, $pmVal, $ppDerived,
                 $qCount, $marksPerQ, $negEn, $negVal, $selMethod,
-                3, 'warn', 1, $admin['id'],
+                3, 'auto_submit', $admin['id'],
             ]);
             $newQuizId = (int) $pdo->lastInsertId();
             audit_log($admin, 'quiz_draft_created', 'quiz', $newQuizId, null, [
@@ -602,8 +608,9 @@ include __DIR__ . '/_nav.php';
           </div>
           <div class="col-6"><label class="form-label">Number of Questions *</label><input type="number" name="new_q_count" class="form-control" min="1" max="1000" value="50" required></div>
           <div class="col-6"><label class="form-label">Duration (min)</label><input type="number" name="new_duration" class="form-control" min="1" max="480" placeholder="Undecided"></div>
-          <div class="col-6"><label class="form-label">Marks / Question</label><input type="number" step="0.25" name="new_marks" class="form-control" min="0.25" value="1"></div>
-          <div class="col-6"><label class="form-label">Method</label><select name="new_method" class="form-select"><option value="manual">Manual</option><option value="balanced_auto">Balanced Auto</option></select></div>
+          <div class="col-4"><label class="form-label">Marks / Q</label><input type="number" step="0.25" name="new_marks" class="form-control" min="0.25" value="1"></div>
+          <div class="col-4"><label class="form-label">Passing Marks *</label><input type="number" step="0.25" name="new_passing_marks" class="form-control" min="0" required placeholder="Required"></div>
+          <div class="col-4"><label class="form-label">Method</label><select name="new_method" class="form-select"><option value="manual">Manual</option><option value="balanced_auto">Balanced Auto</option></select></div>
           <div class="col-12">
             <label class="form-label">Negative Marking (Optional)</label>
             <div class="input-group"><span class="input-group-text"><input class="form-check-input mt-0" type="checkbox" name="new_neg_enabled" value="1"></span><input type="number" step="0.25" min="0" name="new_neg_value" class="form-control" value="0"></div>

@@ -103,7 +103,7 @@ include __DIR__ . '/includes/header.php';
         <?php elseif (!$elig['allowed']): ?>
           <div class="alert alert-secondary mb-0"><i class="bi bi-info-circle me-1"></i><?= e($elig['reason']) ?></div>
         <?php else: ?>
-          <form method="post" action="<?= e(base_url('take-exam.php?quiz=' . (int) $quiz['id'])) ?>" class="border-top pt-4">
+          <form method="post" action="<?= e(base_url('take-exam.php?quiz=' . (int) $quiz['id'])) ?>" id="beginExamForm" data-require-fs="<?= !empty($quiz['require_fullscreen']) ? '1' : '0' ?>" class="border-top pt-4">
             <?= csrf_field() ?>
             <input type="hidden" name="acknowledge" value="1">
             <div class="form-check mb-3">
@@ -112,11 +112,40 @@ include __DIR__ . '/includes/header.php';
                 I have read and agree to follow the examination rules and supervision policy.
               </label>
             </div>
+            <div id="fsStartNotice" class="alert alert-warning small py-2 d-none" role="alert"></div>
             <div class="d-flex justify-content-between align-items-center gap-2">
               <a href="<?= e(base_url('exams.php')) ?>" class="btn btn-outline-secondary">Cancel</a>
-              <button type="submit" class="btn btn-primary btn-lg px-4"><i class="bi bi-play-fill me-1"></i> Start Examination</button>
+              <button type="submit" id="beginExamBtn" class="btn btn-primary btn-lg px-4"><i class="bi bi-play-fill me-1"></i> Begin Examination</button>
             </div>
           </form>
+          <script>
+          (() => {
+            const f = document.getElementById('beginExamForm');
+            if (!f) return;
+            const reqFs = f.dataset.requireFs === '1';
+            const notice = document.getElementById('fsStartNotice');
+            const btn = document.getElementById('beginExamBtn');
+            let fsHandled = false;
+            f.addEventListener('submit', async (e) => {
+              if (!reqFs || fsHandled) return;
+              e.preventDefault();
+              fsHandled = true;
+              if (btn) btn.disabled = true;
+              try {
+                if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
+                  await document.documentElement.requestFullscreen();
+                }
+                f.submit();
+              } catch (err) {
+                if (notice) {
+                  notice.textContent = 'Fullscreen permission was not granted by the browser. You will be prompted to enter fullscreen once the exam opens. Click Begin Examination again to proceed.';
+                  notice.classList.remove('d-none');
+                }
+                if (btn) btn.disabled = false;
+              }
+            });
+          })();
+          </script>
         <?php endif; ?>
       </div>
     </div>

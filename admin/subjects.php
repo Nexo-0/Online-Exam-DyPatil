@@ -126,14 +126,67 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             redirect('admin/subjects.php?subject=' . $sid);
         }
+    } elseif ($action === 'reactivate_retired') {
+        $sid = (int) ($_POST['subject_id'] ?? 0);
+        $confirmed = !empty($_POST['confirm_reactivate']);
+        $ids = array_values(array_unique(array_map('intval', $_POST['reactivate_ids'] ?? [])));
+
+        if (!$ids) {
+            $errors[] = 'Select at least one retired question to reactivate.';
+        } elseif (!$confirmed) {
+            $rc = count($ids);
+            $noun = $rc === 1 ? 'retired question' : 'retired questions';
+            $errors[] = "You selected {$rc} {$noun}. Confirm reactivation using the checkbox before submitting.";
+        } else {
+            $rules = get_subject_syllabus_rules($pdo, $sid);
+            $pdo->beginTransaction();
+            try {
+                $sel = $pdo->prepare("SELECT id, unit, topic, status FROM master_questions WHERE id = ? AND subject_id = ? FOR UPDATE");
+                $upd = $pdo->prepare("UPDATE master_questions SET status = 'active', updated_by = ? WHERE id = ? AND subject_id = ? AND status = 'inactive'");
+                $reactivated = 0;
+                $blocked = 0;
+                foreach ($ids as $rid) {
+                    $sel->execute([$rid, $sid]);
+                    $row = $sel->fetch();
+                    if (!$row || $row['status'] !== 'inactive') {
+                        continue;
+                    }
+                    if (!is_question_syllabus_eligible($rules, (string) $row['unit'], (string) $row['topic'])) {
+                        $blocked++;
+                        continue;
+                    }
+                    $upd->execute([$admin['id'], $rid, $sid]);
+                    $reactivated++;
+                }
+                $pdo->commit();
+                audit_log($admin, 'retired_questions_reactivated', 'subject', $sid, null, [
+                    'reactivated' => $reactivated,
+                    'blocked_out_of_syllabus' => $blocked,
+                ]);
+                $msg = "Reactivated {$reactivated} eligible retired question(s) (original IDs, content, and answer keys preserved).";
+                if ($blocked > 0) $msg .= " {$blocked} out-of-syllabus question(s) were skipped.";
+                flash($reactivated > 0 ? 'success' : 'warning', $msg);
+                redirect('admin/subjects.php?subject=' . $sid . '&view=retired');
+            } catch (Throwable $e) {
+                $pdo->rollBack();
+                error_log('reactivate_retired: ' . $e->getMessage());
+                $errors[] = 'Failed to reactivate retired questions. No changes were saved.';
+            }
+        }
     } elseif ($action === 'toggle_subject') {
         $sid = (int) ($_POST['subject_id'] ?? 0);
         if ($sid > 0) {
-            $pdo->prepare('UPDATE subjects SET is_active = 1 - is_active WHERE id = ?')->execute([$sid]);
-            audit_log($admin, 'subject_status_toggled', 'subject', $sid);
-            flash('success', 'Subject status updated.');
+            $stCur = $pdo->prepare('SELECT is_active, course_code FROM subjects WHERE id = ? LIMIT 1');
+            $stCur->execute([$sid]);
+            $sRow = $stCur->fetch();
+            if ($sRow) {
+                $newState = ((int) $sRow['is_active'] === 1) ? 0 : 1;
+                $pdo->prepare('UPDATE subjects SET is_active = ? WHERE id = ?')->execute([$newState, $sid]);
+                audit_log($admin, $newState ? 'subject_activated' : 'subject_deactivated', 'subject', $sid, ['is_active' => (int) $sRow['is_active']], ['is_active' => $newState]);
+                flash('success', "Subject {$sRow['course_code']} marked " . ($newState ? 'Active' : 'Inactive') . '.');
+            }
         }
-        redirect('admin/subjects.php');
+        redirect('admin/subjects.php?subject=' . $sid);
     }
 }
 
@@ -296,14 +349,17 @@ include __DIR__ . '/_nav.php';
           <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-3">
             <div>
               <span class="dypp-tag"><?= e($selectedSubject['course_code']) ?></span>
+              <span class="badge ms-1 bg-<?= $selectedSubject['is_active'] ? 'success' : 'secondary' ?>"><?= $selectedSubject['is_active'] ? 'Active' : 'Inactive' ?></span>
               <h5 class="fw-bold mt-1 mb-0"><?= e($selectedSubject['name']) ?></h5>
               <small class="text-muted"><?= e($selectedSubject['department'] ?: '—') ?> &middot; <?= e($selectedSubject['semester'] ?: '—') ?> &middot; <?= e($selectedSubject['scheme'] ?: '—') ?></small>
             </div>
-            <form method="post">
+            <form method="post" <?= $selectedSubject['is_active'] ? 'data-confirm-submit="Deactivate subject ' . e($selectedSubject['course_code']) . '? It will be hidden from new imports and exam creation until reactivated."' : '' ?>>
               <?= csrf_field() ?>
               <input type="hidden" name="action" value="toggle_subject">
               <input type="hidden" name="subject_id" value="<?= (int) $selectedSubject['id'] ?>">
-              <button type="submit" class="btn btn-sm btn-outline-secondary"><?= $selectedSubject['is_active'] ? 'Subject Active' : 'Subject Inactive' ?></button>
+              <button type="submit" class="btn btn-sm btn-outline-<?= $selectedSubject['is_active'] ? 'warning' : 'success' ?>">
+                <?= $selectedSubject['is_active'] ? 'Deactivate Subject' : 'Activate Subject' ?>
+              </button>
             </form>
           </div>
 
@@ -348,32 +404,64 @@ include __DIR__ . '/_nav.php';
         </div>
 
         <?php if ($viewMode === 'retired'): ?>
-          <!-- Read-Only Retired Questions View -->
-          <div class="card overflow-hidden">
-            <div class="card-header fw-bold d-flex justify-content-between align-items-center">
+          <!-- Retired Questions View with Safe Syllabus-Checked Reactivation -->
+          <form method="post" class="card overflow-hidden">
+            <?= csrf_field() ?>
+            <input type="hidden" name="action" value="reactivate_retired">
+            <input type="hidden" name="subject_id" value="<?= (int) $selectedSubject['id'] ?>">
+            <div class="card-header fw-bold d-flex flex-wrap justify-content-between align-items-center gap-2">
               <span>Retired Questions — <?= e($selectedSubject['course_code']) ?> (<?= count($retiredList) ?>)</span>
-              <span class="badge bg-secondary">Read-only · Preserved for history</span>
+              <span class="badge bg-secondary">Preserves original IDs, content &amp; answer keys</span>
+            </div>
+            <div class="p-3 border-bottom d-flex flex-wrap justify-content-between align-items-center gap-2 small bg-soft">
+              <div class="form-check mb-0">
+                <input class="form-check-input" type="checkbox" name="confirm_reactivate" id="subConfirmReactChk" value="1">
+                <label class="form-check-label fw-semibold" for="subConfirmReactChk">
+                  I confirm reactivating selected eligible retired questions (out-of-syllabus rows cannot be reactivated).
+                </label>
+              </div>
+              <div class="d-flex gap-2">
+                <button type="button" class="btn btn-sm btn-outline-secondary" id="subSelEligBtn">Select Eligible</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary" id="subClrEligBtn">Clear</button>
+                <button type="submit" class="btn btn-sm btn-primary">Reactivate Selected</button>
+              </div>
             </div>
             <div class="table-responsive" style="max-height:520px">
               <table class="table table-sm align-middle mb-0">
-                <thead class="sticky-top"><tr><th>ID</th><th>Question</th><th>Unit / Topic</th><th class="text-center">Diff</th><th class="text-center">Key</th></tr></thead>
+                <thead class="sticky-top"><tr><th style="width:36px"></th><th>ID</th><th>Question</th><th>Unit / Topic</th><th class="text-center">Eligibility</th><th class="text-center">Key</th></tr></thead>
                 <tbody>
                   <?php if (!$retiredList): ?>
-                    <tr><td colspan="5" class="text-center text-muted py-4">No retired questions for this subject.</td></tr>
+                    <tr><td colspan="6" class="text-center text-muted py-4">No retired questions for this subject.</td></tr>
                   <?php endif; ?>
-                  <?php foreach ($retiredList as $rq): ?>
-                    <tr>
+                  <?php foreach ($retiredList as $rq):
+                    $isElig = is_question_syllabus_eligible($rules, (string) $rq['unit'], (string) $rq['topic']);
+                  ?>
+                    <tr class="<?= $isElig ? '' : 'opacity-75' ?>">
+                      <td>
+                        <?php if ($isElig): ?>
+                          <input type="checkbox" class="form-check-input sub-ret-chk" name="reactivate_ids[]" value="<?= (int) $rq['id'] ?>">
+                        <?php else: ?>
+                          <i class="bi bi-slash-circle text-muted" title="Outside active syllabus scope"></i>
+                        <?php endif; ?>
+                      </td>
                       <td class="small tabular-nums fw-semibold">#<?= (int) $rq['id'] ?></td>
                       <td class="small"><?= e($rq['question']) ?></td>
                       <td class="small text-muted"><?= e(explode(' - ', $rq['unit'])[0]) ?> · <?= e($rq['topic']) ?></td>
-                      <td class="text-center"><span class="badge bg-light text-dark border"><?= e($rq['difficulty']) ?></span></td>
+                      <td class="text-center"><span class="badge bg-<?= $isElig ? 'success' : 'secondary' ?>"><?= $isElig ? 'Eligible' : 'Out of syllabus' ?></span></td>
                       <td class="text-center"><span class="badge bg-dark"><?= e($rq['correct_answer']) ?></span></td>
                     </tr>
                   <?php endforeach; ?>
                 </tbody>
               </table>
             </div>
-          </div>
+          </form>
+          <script>
+          (() => {
+            const c = () => Array.from(document.querySelectorAll('.sub-ret-chk'));
+            document.getElementById('subSelEligBtn')?.addEventListener('click', () => c().forEach(x => { x.checked = true; }));
+            document.getElementById('subClrEligBtn')?.addEventListener('click', () => c().forEach(x => { x.checked = false; }));
+          })();
+          </script>
         <?php else: ?>
           <!-- Syllabus Scope & Unit Weightages -->
           <div class="card p-4">

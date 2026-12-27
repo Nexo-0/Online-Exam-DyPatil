@@ -28,7 +28,7 @@ function csv_header(string $filename): void
     send_no_cache_headers();
 }
 
-// ==================== OFFICIAL RESULTS CSV (9 EXACT COLUMNS, NO TIMESTAMPS, NO AUDIT) ====================
+// ==================== OFFICIAL RESULTS CSV (SIMPLIFIED, NO BATCHES, NO TIMESTAMPS, NO AUDIT) ====================
 if ($type === 'results_csv' || $type === 'attempts_csv') {
     if (!$isStaff) {
         http_response_code(403);
@@ -36,37 +36,28 @@ if ($type === 'results_csv' || $type === 'attempts_csv') {
     }
 
     $quizId  = (int) ($_GET['quiz'] ?? 0);
-    $batchId = (int) ($_GET['batch'] ?? 0);
     $resultFilter = in_array($_GET['result'] ?? '', ['pass', 'fail'], true) ? $_GET['result'] : '';
     $search  = clean_string($_GET['q'] ?? '', 80);
 
     $sql = "
-        SELECT u.name AS student_name, COALESCE(u.roll_no, u.original_roll_no) AS roll_no, q.title AS exam_name,
-               COALESCE(b.name, 'Unassigned') AS batch_name,
-               a.total_marks, a.score, q.passing_percent,
-               ROUND(CASE WHEN a.total_marks > 0 THEN (a.score * 100.0 / a.total_marks) ELSE 0 END, 2) AS pct
+        SELECT u.name AS student_name, COALESCE(u.roll_no, u.original_roll_no) AS roll_no,
+               q.title AS exam_name, a.total_marks, a.score,
+               q.passing_marks, q.passing_percent
         FROM attempts a
         JOIN users u ON u.id = a.user_id
         JOIN quizzes q ON q.id = a.quiz_id
-        LEFT JOIN exam_batches b ON b.id = a.batch_id
         WHERE a.status <> 'in_progress'
           AND a.attempt_type = 'OFFICIAL'
           AND u.is_test_account = 0
     ";
     $args = [];
     if ($quizId > 0)  { $sql .= ' AND a.quiz_id = ?';  $args[] = $quizId; }
-    if ($batchId > 0) { $sql .= ' AND a.batch_id = ?'; $args[] = $batchId; }
     if ($search !== '') {
-        $sql .= ' AND (u.name LIKE ? OR u.roll_no LIKE ?)';
+        $sql .= ' AND (u.name LIKE ? OR COALESCE(u.roll_no, u.original_roll_no) LIKE ?)';
         $args[] = "%$search%";
         $args[] = "%$search%";
     }
-    if ($resultFilter === 'pass') {
-        $sql .= ' HAVING pct >= q.passing_percent';
-    } elseif ($resultFilter === 'fail') {
-        $sql .= ' HAVING pct < q.passing_percent';
-    }
-    $sql .= ' ORDER BY q.title ASC, batch_name ASC, u.roll_no ASC, u.name ASC';
+    $sql .= ' ORDER BY q.title ASC, COALESCE(u.roll_no, u.original_roll_no) ASC, u.name ASC';
 
     $stmt = $pdo->prepare($sql);
     $stmt->execute($args);
@@ -78,27 +69,23 @@ if ($type === 'results_csv' || $type === 'attempts_csv') {
         'Student Name',
         'Roll Number',
         'Examination',
-        'Batch',
-        'Total Marks',
         'Marks Obtained',
-        'Percentage',
-        'Passing Percentage',
+        'Total Marks',
+        'Passing',
         'Result',
     ]);
     foreach ($stmt as $r) {
-        $pct = (float) $r['pct'];
-        $passPct = (float) $r['passing_percent'];
-        $status = $pct >= $passPct ? 'PASS' : 'FAIL';
+        $eval = evaluate_pass_fail((float) $r['score'], (float) $r['total_marks'], $r);
+        if ($resultFilter === 'pass' && !$eval['passed']) continue;
+        if ($resultFilter === 'fail' && $eval['passed']) continue;
         fputcsv($out, [
             csv_safe($r['student_name']),
             csv_safe($r['roll_no'] ?? ''),
             csv_safe($r['exam_name']),
-            csv_safe($r['batch_name']),
-            format_score($r['total_marks']),
             format_score($r['score']),
-            number_format($pct, 2) . '%',
-            number_format($passPct, 0) . '%',
-            $status,
+            format_score($r['total_marks']),
+            csv_safe($eval['threshold_display']),
+            $eval['label'],
         ]);
     }
     fclose($out);

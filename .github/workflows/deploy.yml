@@ -38,10 +38,13 @@ jobs:
           set -e
           find . -type f -name '*.php' -not -path './.git/*' -print0 | xargs -0 -n1 php -l
 
+      - name: Check JS syntax
+        run: node --check assets/js/app.js
+
       - name: Validate no tracked secrets or local dumps
         run: |
           set -e
-          ! git ls-files | grep -E '(config/config\.local\.php|config/\.hmac\.key|^\.env$|\.sql\.gz$|\.pem$|\.key$)'
+          ! git ls-files | grep -E '(config/config\.local\.php|config/\.hmac\.key|config/\.installed\.lock|^\.env$|\.sql\.gz$|\.pem$|\.key$)'
           test -f config/config.local.example.php
           test -f .env.example
           test -f health.php
@@ -84,6 +87,7 @@ jobs:
             --exclude '.github/' \
             --exclude 'config/config.local.php' \
             --exclude 'config/.hmac.key' \
+            --exclude 'config/.installed.lock' \
             --exclude '.env' \
             --exclude 'uploads/' \
             --exclude '*.csv' \

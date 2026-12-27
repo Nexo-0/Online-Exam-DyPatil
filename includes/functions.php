@@ -110,6 +110,35 @@ function format_score(float|int|string $value): string
 }
 
 /**
+ * Evaluates PASS / FAIL consistently using absolute `passing_marks` when configured,
+ * falling back to legacy `passing_percent` ONLY for historical exams where `passing_marks` is NULL.
+ *
+ * @return array{passed:bool,label:string,rule:string,threshold_display:string}
+ */
+function evaluate_pass_fail(float $score, float $totalMarks, array $quizCfg): array
+{
+    if (array_key_exists('passing_marks', $quizCfg) && $quizCfg['passing_marks'] !== null && $quizCfg['passing_marks'] !== '') {
+        $pm = (float) $quizCfg['passing_marks'];
+        $passed = $score >= $pm;
+        return [
+            'passed'            => $passed,
+            'label'             => $passed ? 'PASS' : 'FAIL',
+            'rule'              => 'marks',
+            'threshold_display' => format_score($pm) . ' / ' . format_score($totalMarks),
+        ];
+    }
+    $pp = (float) ($quizCfg['passing_percent'] ?? 0);
+    $pct = $totalMarks > 0 ? round(($score * 100.0) / $totalMarks, 2) : 0.0;
+    $passed = $pct >= $pp;
+    return [
+        'passed'            => $passed,
+        'label'             => $passed ? 'PASS' : 'FAIL',
+        'rule'              => 'percent',
+        'threshold_display' => rtrim(rtrim(number_format($pp, 2, '.', ''), '0'), '.') . '% (legacy)',
+    ];
+}
+
+/**
  * Computes consistent attempt totals honoring per-exam marks_per_question
  * and optional negative marking. Clamps final score at >= 0.
  */
@@ -329,4 +358,181 @@ function allocate_hamilton_balanced(
         'diff_counts' => $diffCounts,
         'shortfall'   => max(0, $targetCount - count($picked)),
     ];
+}
+
+/**
+ * Transactional, exact-once server-authoritative attempt finalizer.
+ * Reused by both manual/timer submission (`submit-exam.php`) and server-enforced
+ * interruption `auto_submit` (`log-interruption.php`).
+ *
+ * When `$alreadyInTransaction` is true, caller holds the transaction and row lock.
+ *
+ * @return array{ok:bool,already_submitted:bool,attempt_id:int,status:string,score?:float,total_marks?:float,auto_reason?:string}
+ */
+function finalize_exam_attempt(
+    PDO $pdo,
+    int $attemptId,
+    int $userId,
+    int $quizId,
+    array $submittedAnswers = [],
+    string $autoReason = '',
+    bool $alreadyInTransaction = false,
+    ?array $actor = null
+): array {
+    $ownTx = !$alreadyInTransaction;
+    if ($ownTx) {
+        $pdo->beginTransaction();
+    }
+    try {
+        $attStmt = $pdo->prepare('SELECT * FROM attempts WHERE id = ? AND user_id = ? AND quiz_id = ? FOR UPDATE');
+        $attStmt->execute([$attemptId, $userId, $quizId]);
+        $att = $attStmt->fetch();
+
+        if (!$att) {
+            if ($ownTx) $pdo->rollBack();
+            return ['ok' => false, 'already_submitted' => false, 'attempt_id' => $attemptId, 'status' => 'not_found'];
+        }
+
+        // Exact-once guarantee: never re-grade or duplicate an already-finalized attempt
+        if ($att['status'] !== 'in_progress') {
+            if ($ownTx) $pdo->commit();
+            return [
+                'ok'                => true,
+                'already_submitted' => true,
+                'attempt_id'        => (int) $att['id'],
+                'status'            => (string) $att['status'],
+                'score'             => (float) $att['score'],
+                'total_marks'       => (float) $att['total_marks'],
+                'auto_reason'       => (string) ($att['auto_submit_reason'] ?? ''),
+            ];
+        }
+
+        if (!empty($att['deadline_at']) && time() > strtotime((string) $att['deadline_at']) && $autoReason === '') {
+            $autoReason = 'time_expired';
+        }
+
+        // Server-saved answers always take precedence over missing POST fields
+        $merged = [];
+        $saStmt = $pdo->prepare('SELECT question_id, selected_option_id FROM attempt_answers WHERE attempt_id = ?');
+        $saStmt->execute([$attemptId]);
+        foreach ($saStmt->fetchAll() as $sa) {
+            if ($sa['selected_option_id'] !== null) {
+                $merged[(int) $sa['question_id']] = (int) $sa['selected_option_id'];
+            }
+        }
+        foreach ($submittedAnswers as $k => $v) {
+            $qk = (int) $k;
+            $ov = (int) $v;
+            if ($qk > 0 && $ov > 0 && !isset($merged[$qk])) {
+                $merged[$qk] = $ov;
+            }
+        }
+
+        $frozenIds = json_decode((string) ($att['question_order_json'] ?? ''), true);
+        if (is_array($frozenIds) && $frozenIds) {
+            $ph = implode(',', array_fill(0, count($frozenIds), '?'));
+            $qStmt = $pdo->prepare("SELECT id, marks FROM questions WHERE quiz_id = ? AND id IN ($ph)");
+            $qStmt->execute(array_merge([$quizId], array_map('intval', $frozenIds)));
+        } else {
+            $qStmt = $pdo->prepare('SELECT id, marks FROM questions WHERE quiz_id = ? AND is_active = 1');
+            $qStmt->execute([$quizId]);
+        }
+        $questions = $qStmt->fetchAll();
+        if (!$questions) {
+            throw new RuntimeException('No questions found for grading.');
+        }
+
+        $qIds = array_column($questions, 'id');
+        $phO = implode(',', array_fill(0, count($qIds), '?'));
+        $oStmt = $pdo->prepare("SELECT id, question_id, is_correct FROM options WHERE question_id IN ($phO)");
+        $oStmt->execute($qIds);
+
+        $validOpts = [];
+        foreach ($oStmt->fetchAll() as $o) {
+            $validOpts[(int) $o['question_id']][(int) $o['id']] = (bool) $o['is_correct'];
+        }
+
+        $qInfoStmt = $pdo->prepare('SELECT marks_per_question, negative_marking_enabled, negative_marking_value FROM quizzes WHERE id = ? LIMIT 1');
+        $qInfoStmt->execute([$quizId]);
+        $quizCfg = $qInfoStmt->fetch() ?: [];
+
+        $calc = calculate_attempt_totals($questions, $validOpts, $merged, $quizCfg);
+        $score = $calc['score'];
+        $totalMarks = $calc['total_marks'];
+        $correct = $calc['correct'];
+        $wrong = $calc['wrong'];
+        $unanswered = $calc['unanswered'];
+        $grading = $calc['grading'];
+
+        $startedTs = !empty($att['started_at']) ? strtotime((string) $att['started_at']) : time();
+        $timeTaken = max(0, time() - $startedTs);
+        if (!empty($att['deadline_at'])) {
+            $maxDur = max(0, strtotime((string) $att['deadline_at']) - $startedTs);
+            if ($maxDur > 0 && $timeTaken > $maxDur) {
+                $timeTaken = $maxDur;
+            }
+        }
+
+        $status = $autoReason !== '' ? 'auto_submitted' : (!empty($att['is_flagged']) ? 'flagged' : 'submitted');
+        $integrityHash = sign_payload([
+            'attempt_id' => $attemptId,
+            'user_id'    => $userId,
+            'quiz_id'    => $quizId,
+            'score'      => $score,
+            'total'      => $totalMarks,
+            'correct'    => $correct,
+            'wrong'      => $wrong,
+            'skipped'    => $unanswered,
+        ]);
+
+        $pdo->prepare('
+            UPDATE attempts
+            SET score = ?, total_marks = ?, correct_count = ?, wrong_count = ?, unanswered_count = ?,
+                time_taken_sec = ?, status = ?, auto_submit_reason = ?, integrity_hash = ?, submitted_at = NOW()
+            WHERE id = ?
+        ')->execute([
+            $score, $totalMarks, $correct, $wrong, $unanswered,
+            $timeTaken, $status, $autoReason ?: null, $integrityHash, $attemptId,
+        ]);
+
+        $insAns = $pdo->prepare('
+            INSERT INTO attempt_answers (attempt_id, question_id, selected_option_id, original_option_id, is_correct, original_is_correct, saved_at)
+            VALUES (?, ?, ?, ?, ?, ?, NOW())
+            ON DUPLICATE KEY UPDATE
+                selected_option_id = VALUES(selected_option_id),
+                original_option_id = VALUES(original_option_id),
+                is_correct = VALUES(is_correct),
+                original_is_correct = VALUES(original_is_correct),
+                saved_at = NOW()
+        ');
+        foreach ($grading as $qid => [$pickedOpt, $isCorr]) {
+            $insAns->execute([$attemptId, $qid, $pickedOpt, $pickedOpt, $isCorr, $isCorr]);
+        }
+
+        if ($ownTx) {
+            $pdo->commit();
+        }
+        audit_log($actor ?? ['id' => $userId, 'role' => 'student'],
+            $autoReason !== '' ? 'exam_auto_submitted' : 'exam_submitted',
+            'attempt',
+            $attemptId,
+            null,
+            ['quiz_id' => $quizId, 'score' => $score, 'total' => $totalMarks, 'reason' => $autoReason ?: 'manual']
+        );
+
+        return [
+            'ok'                => true,
+            'already_submitted' => false,
+            'attempt_id'        => $attemptId,
+            'status'            => $status,
+            'score'             => $score,
+            'total_marks'       => $totalMarks,
+            'auto_reason'       => $autoReason,
+        ];
+    } catch (Throwable $e) {
+        if ($ownTx && $pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $e;
+    }
 }

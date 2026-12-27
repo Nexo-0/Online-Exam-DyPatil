@@ -1,6 +1,7 @@
-# Environment / secrets
+# Environment / secrets / install state
 config/config.local.php
 config/.hmac.key
+config/.installed.lock
 .env
 .env.local
 .env.*

@@ -5,7 +5,7 @@ Options -Indexes
 ServerSignature Off
 
 # Block direct HTTP access to sensitive files and extensions
-<FilesMatch "\.(sql|sqlite|db|csv|bak|old|log|env|local|ini|md|yml|yaml|git.*|sh|bat|ps1)$">
+<FilesMatch "(^\.env|\.(sql|sqlite|db|csv|bak|old|log|env|local|lock|ini|md|yml|yaml|git.*|sh|bat|ps1)$)">
   <IfModule mod_authz_core.c>
     Require all denied
   </IfModule>

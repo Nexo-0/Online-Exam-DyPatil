@@ -120,7 +120,9 @@ include __DIR__ . '/_nav.php';
           </thead>
           <tbody>
             <?php foreach ($events as $ev):
-              $isInfo = in_array($ev['event_type'], ['window_focus', 'network_online', 'session_resumed'], true);
+              $isInfo = in_array($ev['event_type'], ['window_focus', 'network_online', 'network_offline', 'session_resumed'], true);
+              $isCounted = !isset($ev['counts_as_violation']) || (int) $ev['counts_as_violation'] === 1;
+              $badgeClass = $isInfo ? 'info text-dark' : ($isCounted ? 'warning text-dark' : 'secondary');
             ?>
               <tr>
                 <td class="small text-muted tabular-nums"><?= e(date('d M Y, H:i:s', strtotime($ev['created_at']))) ?></td>
@@ -128,7 +130,10 @@ include __DIR__ . '/_nav.php';
                 <td class="small tabular-nums"><?= e($ev['roll_no'] ?: '—') ?></td>
                 <td class="small"><?= e($ev['exam_name']) ?></td>
                 <td class="text-center small"><a href="<?= e(base_url('result.php?id=' . (int) $ev['attempt_id'])) ?>">#<?= (int) $ev['attempt_id'] ?></a></td>
-                <td><span class="badge bg-<?= $isInfo ? 'info text-dark' : 'warning text-dark' ?>"><?= e($eventTypes[$ev['event_type']] ?? $ev['event_type']) ?></span></td>
+                <td>
+                  <span class="badge bg-<?= $badgeClass ?>"><?= e($eventTypes[$ev['event_type']] ?? $ev['event_type']) ?></span>
+                  <?php if (!$isInfo && !$isCounted): ?><span class="small text-muted ms-1">(deduped)</span><?php endif; ?>
+                </td>
                 <td class="small text-muted"><?= e($ev['details'] ?: '—') ?></td>
                 <td class="text-center tabular-nums">
                   <span class="badge bg-<?= !empty($ev['is_flagged']) ? 'danger' : 'secondary' ?>"><?= (int) $ev['interruption_count'] ?></span>
