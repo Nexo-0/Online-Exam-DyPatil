@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6.0.3
         with:
           ref: ${{ github.ref }}
 
@@ -92,7 +92,7 @@ jobs:
     environment: production
     steps:
       - name: Checkout approved release ref
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6.0.3
         with:
           ref: ${{ github.event.inputs.release_ref }}
 
