@@ -37,6 +37,7 @@ $migrationFiles = [
     __DIR__ . '/database/migrations/008_syllabus_scope.sql',
     __DIR__ . '/database/migrations/009_interruption_idempotency.sql',
     __DIR__ . '/database/migrations/010_passing_marks_and_subject_fix.sql',
+    __DIR__ . '/database/migrations/011_decimal_question_marks.sql',
 ];
 
 function installer_write_lock(int $migrationCount): void

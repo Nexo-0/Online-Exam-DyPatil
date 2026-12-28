@@ -59,7 +59,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         $shuffle = build_attempt_shuffle($qIds, $optIdsByQ);
-        $totalMarks = array_sum(array_map(fn($r) => (int) $r['marks'], $qRows));
+        $marksPerQ = (isset($quiz['marks_per_question']) && (float) $quiz['marks_per_question'] > 0)
+            ? round((float) $quiz['marks_per_question'], 2)
+            : null;
+        $totalMarks = $marksPerQ !== null
+            ? round(count($qRows) * $marksPerQ, 2)
+            : round(array_sum(array_map(fn($r) => (float) $r['marks'], $qRows)), 2);
 
         $pdo->prepare("
             INSERT INTO attempts
@@ -288,7 +293,7 @@ include __DIR__ . '/_nav.php';
               <td class="small fw-semibold"><?= e($th['qtitle']) ?></td>
               <td><span class="badge bg-dark">ADMIN_TEST</span></td>
               <td><span class="badge bg-<?= $th['status'] === 'submitted' ? 'success' : 'warning text-dark' ?>"><?= e($th['status']) ?></span></td>
-              <td class="small tabular-nums"><?= (int) $th['score'] ?> / <?= (int) $th['total_marks'] ?></td>
+              <td class="small tabular-nums"><?= e(format_score($th['score'])) ?> / <?= e(format_score($th['total_marks'])) ?></td>
               <td class="small text-muted tabular-nums"><?= e(date('d M Y, H:i:s', strtotime($th['started_at']))) ?></td>
               <td class="text-end text-nowrap">
                 <?php if ($th['status'] === 'in_progress'): ?>

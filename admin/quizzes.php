@@ -59,14 +59,16 @@ if ($action === 'new_version' && $id > 0) {
     if ($oRow) {
         $newTitle = clean_string($oRow['title'] . ' (New Draft)', 150);
         $pdo->prepare("
-            INSERT INTO quizzes (subject_id, title, tag, subject, course_code, intro, instructions, duration_minutes, passing_percent,
+            INSERT INTO quizzes (subject_id, title, tag, subject, course_code, intro, instructions, duration_minutes, passing_marks, passing_percent,
                                  is_published, is_locked_snapshot, policy_locked, is_archived, expected_question_count,
                                  marks_per_question, negative_marking_enabled, negative_marking_value, selection_method,
                                  max_tab_switches, integrity_policy, require_fullscreen, max_attempts, allow_retake_requests, created_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ")->execute([
             $oRow['subject_id'] ?: null, $newTitle, $oRow['tag'], $oRow['subject'], $oRow['course_code'],
-            $oRow['intro'], $oRow['instructions'], $oRow['duration_minutes'], (int) $oRow['passing_percent'],
+            $oRow['intro'], $oRow['instructions'], $oRow['duration_minutes'],
+            $oRow['passing_marks'] !== null ? (float) $oRow['passing_marks'] : null,
+            (int) $oRow['passing_percent'],
             (int) ($oRow['expected_question_count'] ?? 50),
             (float) ($oRow['marks_per_question'] ?? 1.00),
             (int) ($oRow['negative_marking_enabled'] ?? 0),
@@ -200,9 +202,10 @@ if ($action === 'new' || $action === 'edit') {
     $isPolicyImmutable = $editing && ((int) $editing['is_published'] === 1 || ($hasPolicyLock && !empty($editing['policy_locked'])) || $attemptCountEdit > 0);
     $subjectsList = $pdo->query('SELECT id, course_code, name FROM subjects WHERE is_active = 1 ORDER BY course_code ASC')->fetchAll();
 
-    // Starting form values — NO hardcoded default passing marks!
+    // Starting form values — NO hardcoded default passing marks! Preselect ?subject= when provided.
+    $preSubjectId = (int) ($_GET['subject'] ?? 0);
     $vals = $editing ?: [
-        'subject_id'               => 0,
+        'subject_id'               => $preSubjectId > 0 ? $preSubjectId : 0,
         'title'                    => '',
         'tag'                      => '',
         'subject'                  => '',
@@ -584,7 +587,7 @@ if ($action === 'new' || $action === 'edit') {
 // ---------- LIST ----------
 $rows = $pdo->query('
     SELECT q.*, s.course_code AS sub_code, s.name AS sub_name,
-           (SELECT COUNT(*) FROM questions WHERE quiz_id = q.id) AS qcount,
+           (SELECT COUNT(*) FROM questions WHERE quiz_id = q.id AND is_active = 1) AS qcount,
            (SELECT COUNT(*) FROM attempts  WHERE quiz_id = q.id) AS acount
     FROM quizzes q
     LEFT JOIN subjects s ON s.id = q.subject_id

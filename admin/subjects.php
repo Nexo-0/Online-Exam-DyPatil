@@ -46,6 +46,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 redirect('admin/subjects.php?subject=' . $sid);
             }
         }
+    } elseif ($action === 'edit_subject') {
+        $sid  = (int) ($_POST['subject_id'] ?? 0);
+        $name = clean_string($_POST['name'] ?? '', 150);
+        $dept = clean_string($_POST['department'] ?? '', 100);
+        $sem  = clean_string($_POST['semester'] ?? '', 30);
+        $sch  = clean_string($_POST['scheme'] ?? '', 30);
+        if ($sid <= 0 || mb_strlen($name) < 3) {
+            $errors[] = 'Select a valid subject and enter a name (at least 3 characters).';
+        } else {
+            $stCur = $pdo->prepare('SELECT id, course_code, name, department, semester, scheme FROM subjects WHERE id = ? LIMIT 1');
+            $stCur->execute([$sid]);
+            $before = $stCur->fetch();
+            if (!$before) {
+                $errors[] = 'Subject not found.';
+            } else {
+                $pdo->prepare('UPDATE subjects SET name = ?, department = ?, semester = ?, scheme = ? WHERE id = ?')
+                    ->execute([$name, $dept ?: null, $sem ?: null, $sch ?: null, $sid]);
+                audit_log($admin, 'subject_updated', 'subject', $sid, $before, [
+                    'name' => $name, 'department' => $dept, 'semester' => $sem, 'scheme' => $sch,
+                ]);
+                flash('success', "Updated metadata for Subject {$before['course_code']}.");
+                redirect('admin/subjects.php?subject=' . $sid);
+            }
+        }
     } elseif ($action === 'save_unit') {
         $sid = (int) ($_POST['subject_id'] ?? 0);
         $unitName = clean_string($_POST['unit_name'] ?? '', 120);
@@ -72,7 +96,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         $allowedJson = null;
         if ($rawTopics !== '') {
-            $parts = preg_split('/[\r\n,]+/', $rawTopics) ?: [];
+            // Split strictly on newlines so topic names containing commas stay intact (BUG-SUB-01)
+            $parts = preg_split('/\r\n|\r|\n/', $rawTopics) ?: [];
             $clean = array_values(array_unique(array_filter(array_map('trim', $parts), fn($t) => $t !== '')));
             $allowedJson = json_encode($clean, JSON_UNESCAPED_UNICODE);
         }
@@ -391,6 +416,12 @@ include __DIR__ . '/_nav.php';
             <a href="<?= e(base_url('admin/import-questions.php?subject=' . (int) $selectedSubject['id'])) ?>" class="btn btn-sm btn-primary">
               <i class="bi bi-upload me-1"></i> Import CSV
             </a>
+            <a href="<?= e(base_url('admin/quizzes.php?action=new&subject=' . (int) $selectedSubject['id'])) ?>" class="btn btn-sm btn-outline-primary">
+              <i class="bi bi-plus-circle me-1"></i> Create Exam
+            </a>
+            <button type="button" class="btn btn-sm btn-outline-dark" data-bs-toggle="modal" data-bs-target="#editSubjectModal">
+              <i class="bi bi-pencil me-1"></i> Edit Subject
+            </button>
             <a href="<?= e(base_url('admin/import-questions.php?subject=' . (int) $selectedSubject['id'] . '&mode=replace')) ?>" class="btn btn-sm btn-charcoal">
               <i class="bi bi-arrow-repeat me-1"></i> Replace Question Bank
             </a>
@@ -544,6 +575,45 @@ include __DIR__ . '/_nav.php';
             </form>
           </div>
         <?php endif; ?>
+
+        <!-- Edit Subject Metadata Modal -->
+        <div class="modal fade" id="editSubjectModal" tabindex="-1" aria-hidden="true">
+          <div class="modal-dialog modal-dialog-centered">
+            <form method="post" class="modal-content">
+              <?= csrf_field() ?>
+              <input type="hidden" name="action" value="edit_subject">
+              <input type="hidden" name="subject_id" value="<?= (int) $selectedSubject['id'] ?>">
+              <div class="modal-header">
+                <h5 class="modal-title fw-bold">Edit Subject — <?= e($selectedSubject['course_code']) ?></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+              </div>
+              <div class="modal-body">
+                <div class="row g-2">
+                  <div class="col-12">
+                    <label class="form-label small">Subject Name *</label>
+                    <input class="form-control form-control-sm" name="name" required value="<?= e($selectedSubject['name']) ?>">
+                  </div>
+                  <div class="col-12">
+                    <label class="form-label small">Department</label>
+                    <input class="form-control form-control-sm" name="department" value="<?= e($selectedSubject['department'] ?? '') ?>">
+                  </div>
+                  <div class="col-6">
+                    <label class="form-label small">Semester</label>
+                    <input class="form-control form-control-sm" name="semester" value="<?= e($selectedSubject['semester'] ?? '') ?>">
+                  </div>
+                  <div class="col-6">
+                    <label class="form-label small">Scheme</label>
+                    <input class="form-control form-control-sm" name="scheme" value="<?= e($selectedSubject['scheme'] ?? '') ?>">
+                  </div>
+                </div>
+              </div>
+              <div class="modal-footer">
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="submit" class="btn btn-primary">Save Changes</button>
+              </div>
+            </form>
+          </div>
+        </div>
 
         <!-- Delete / Retire Active Question Bank Confirmation Modal -->
         <div class="modal fade" id="retireBankModal" tabindex="-1" aria-hidden="true">

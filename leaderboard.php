@@ -79,7 +79,7 @@ include __DIR__ . '/includes/header.php';
                 <td class="small text-muted"><?= e($r['college'] ?: 'DY Patil Polytechnic, Ambi') ?></td>
                 <td class="text-center tabular-nums"><?= (int) $r['attempts'] ?></td>
                 <td class="text-center"><span class="badge bg-<?= $acc >= 70 ? 'success' : ($acc >= 50 ? 'warning text-dark' : 'danger') ?> tabular-nums"><?= $acc ?>%</span></td>
-                <td class="text-end fw-bold tabular-nums"><?= (int) $r['total_score'] ?></td>
+                <td class="text-end fw-bold tabular-nums"><?= e(format_score($r['total_score'])) ?></td>
               </tr>
             <?php endforeach; ?>
           </tbody>

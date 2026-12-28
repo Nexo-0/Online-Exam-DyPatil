@@ -35,6 +35,13 @@ if ((int) $qStats['qcount'] === 0) {
     redirect('exams.php');
 }
 
+$displayMarksPerQ = (isset($quiz['marks_per_question']) && (float) $quiz['marks_per_question'] > 0)
+    ? round((float) $quiz['marks_per_question'], 2)
+    : null;
+$displayTotalMarks = $displayMarksPerQ !== null
+    ? round((int) $qStats['qcount'] * $displayMarksPerQ, 2)
+    : round((float) $qStats['total_marks'], 2);
+
 $maxSwitches = (int) ($quiz['max_tab_switches'] ?? 3);
 $policy = (string) ($quiz['integrity_policy'] ?? 'warn');
 
@@ -67,7 +74,7 @@ include __DIR__ . '/includes/header.php';
           <div class="col-4">
             <div class="p-3 rounded bg-soft text-center">
               <div class="stat-label">Total Marks</div>
-              <div class="fs-4 fw-bold tabular-nums"><?= (int) $qStats['total_marks'] ?></div>
+              <div class="fs-4 fw-bold tabular-nums"><?= e(format_score($displayTotalMarks)) ?></div>
             </div>
           </div>
           <div class="col-4">

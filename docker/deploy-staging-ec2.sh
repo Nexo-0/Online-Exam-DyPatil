@@ -74,6 +74,7 @@ OES_APP_DEBUG=false
 OES_FORCE_HTTPS=true
 OES_TRUST_PROXY=true
 APP_PORT=8080
+OES_ALLOWED_HOSTS=${DOMAIN}
 OES_SUPERADMIN_EMAIL=
 OES_HMAC_SECRET=${HMAC_SECRET}
 OES_DB_HOST=db
@@ -90,6 +91,18 @@ EOF
   echo "Created fresh, random staging database credentials in $APP_DIR/.env"
 else
   echo "Existing .env found; preserving all existing credentials and settings."
+  CUR_ALLOWED_HOSTS="$(awk -F= '/^OES_ALLOWED_HOSTS=/{val=substr($0, index($0,"=")+1); gsub(/^[[:space:]"'"'"']+|[[:space:]"'"'"']+$/, "", val); print val; exit}' "$APP_DIR/.env")"
+  if ! grep -q '^OES_ALLOWED_HOSTS=' "$APP_DIR/.env"; then
+    printf '\nOES_ALLOWED_HOSTS=%s\n' "$DOMAIN" >> "$APP_DIR/.env"
+    echo "Added missing OES_ALLOWED_HOSTS=${DOMAIN} to existing $APP_DIR/.env."
+  elif [[ -z "$CUR_ALLOWED_HOSTS" ]]; then
+    ENV_TMP="$(mktemp "$APP_DIR/.env.XXXXXX")"
+    awk -v d="$DOMAIN" '/^OES_ALLOWED_HOSTS=/{if(!done){print "OES_ALLOWED_HOSTS=" d; done=1; next}} {print}' "$APP_DIR/.env" > "$ENV_TMP"
+    mv "$ENV_TMP" "$APP_DIR/.env"
+    echo "Populated empty OES_ALLOWED_HOSTS=${DOMAIN} in existing $APP_DIR/.env."
+  else
+    echo "Preserving existing non-empty OES_ALLOWED_HOSTS in $APP_DIR/.env."
+  fi
   chmod 600 "$APP_DIR/.env"
 fi
 
@@ -161,11 +174,20 @@ if [[ -f /etc/nginx/conf.d/default.conf ]]; then
   mv /etc/nginx/conf.d/default.conf "/etc/nginx/conf.d/default.conf.disabled.$(date +%s)"
 fi
 
+DOMAIN_RE="${DOMAIN//./\\.}"
+
 # Keep the app unavailable over plain HTTP until a valid TLS certificate is issued.
 cat > /etc/nginx/conf.d/oes-staging.conf <<EOF
 server {
+    listen 80 default_server;
+    server_name _;
+    return 400;
+}
+
+server {
     listen 80;
     server_name ${DOMAIN};
+    if (\$http_host !~* "^${DOMAIN_RE}(:80)?\$") { return 400; }
     location ^~ /.well-known/acme-challenge/ {
         root /var/www/certbot;
         default_type text/plain;
@@ -207,14 +229,30 @@ certbot certonly --webroot -w /var/www/certbot -d "$DOMAIN" \
 printf '\n[9/9] Enabling HTTPS reverse proxy and certificate renewal...\n'
 cat > /etc/nginx/conf.d/oes-staging.conf <<EOF
 server {
+    listen 80 default_server;
+    server_name _;
+    return 400;
+}
+
+server {
     listen 80;
     server_name ${DOMAIN};
+    if (\$http_host !~* "^${DOMAIN_RE}(:80)?\$") { return 400; }
     location ^~ /.well-known/acme-challenge/ {
         root /var/www/certbot;
         default_type text/plain;
         try_files \$uri =404;
     }
-    location / { return 301 https://\$host\$request_uri; }
+    location / { return 301 https://${DOMAIN}\$request_uri; }
+}
+
+server {
+    listen 443 ssl default_server;
+    server_name _;
+    ssl_certificate /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    return 400;
 }
 
 server {
@@ -227,13 +265,16 @@ server {
     ssl_session_timeout 1d;
     client_max_body_size 20m;
 
+    # Validate Host header at the reverse-proxy layer before ANY route (including /health.php).
+    if (\$http_host !~* "^${DOMAIN_RE}(:443)?\$") { return 400; }
+
     location ~ ^/(config|database|includes|cli|\\.git)(/|\$) { deny all; }
     location ~* (^|/)\\.env|\\.(sql|csv|log|env|local|lock|md|yml|yaml|bak|old|sh|bat|ps1)\$ { deny all; }
 
     location / {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
-        proxy_set_header Host \$host;
+        proxy_set_header Host ${DOMAIN};
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;

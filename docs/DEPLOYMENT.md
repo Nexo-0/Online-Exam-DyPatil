@@ -43,10 +43,31 @@ Copy `.env.example` to `/opt/online-exam/.env` (`chmod 600 .env`) and fill in un
 | `OES_APP_DEBUG` | Always `false` in production |
 | `OES_FORCE_HTTPS` | `true` in production |
 | `OES_TRUST_PROXY` | `true` behind host Nginx / Caddy / ALB TLS terminator |
+| `OES_ALLOWED_HOSTS` | Comma-separated allow-list of permitted HTTP `Host` values (e.g. `staging-exam.kunalpetare.in`). Required when `OES_FORCE_HTTPS=true` (fails closed with `HTTP 500` if empty). Invalid or untrusted `Host` headers are rejected with `HTTP 400`. |
 | `OES_HMAC_SECRET` | 64-hex secret: `php -r "echo bin2hex(random_bytes(32));"` |
 | `OES_SUPERADMIN_EMAIL` | Optional strict allow-list email pin |
 
 On fresh `mariadb_data` initialization, `docker/db-init/01-init-users.sh` automatically creates both separated users with strict least-privilege grants.
+
+### Updating an Existing `.env` Without Overwriting Credentials
+If an existing staging or production `.env` was created before `OES_ALLOWED_HOSTS` was added, append it safely without modifying any existing secrets:
+
+```bash
+ENV_FILE=/opt/online-exam-staging/.env
+DOMAIN=staging-exam.kunalpetare.in
+CUR_ALLOWED_HOSTS="$(awk -F= '/^OES_ALLOWED_HOSTS=/{val=substr($0, index($0,"=")+1); gsub(/^[[:space:]"'"'"']+|[[:space:]"'"'"']+$/, "", val); print val; exit}' "$ENV_FILE")"
+if ! grep -q '^OES_ALLOWED_HOSTS=' "$ENV_FILE"; then
+  printf '\nOES_ALLOWED_HOSTS=%s\n' "$DOMAIN" >> "$ENV_FILE"
+elif [ -z "$CUR_ALLOWED_HOSTS" ]; then
+  ENV_TMP="$(mktemp "${ENV_FILE}.XXXXXX")"
+  awk -v d="$DOMAIN" '/^OES_ALLOWED_HOSTS=/{if(!done){print "OES_ALLOWED_HOSTS=" d; done=1; next}} {print}' "$ENV_FILE" > "$ENV_TMP"
+  mv "$ENV_TMP" "$ENV_FILE"
+fi
+chmod 600 "$ENV_FILE"
+docker compose --env-file "$ENV_FILE" -p oes_staging up -d --no-deps app
+```
+
+*(Never replace an existing `.env` with `.env.example`.)*
 
 ---
 
@@ -81,17 +102,49 @@ Proxy `443` → `http://127.0.0.1:8080` and pass `X-Forwarded-Proto $scheme` so 
 
 ```nginx
 server {
+    listen 80 default_server;
+    server_name _;
+    return 400;
+}
+
+server {
+    listen 80;
     server_name exam.example.edu;
+    if ($http_host !~* "^exam\.example\.edu(:80)?$") { return 400; }
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+    location / { return 301 https://exam.example.edu$request_uri; }
+}
+
+server {
+    listen 443 ssl default_server;
+    server_name _;
+    ssl_certificate /etc/letsencrypt/live/exam.example.edu/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/exam.example.edu/privkey.pem;
+    return 400;
+}
+
+server {
+    listen 443 ssl;
+    server_name exam.example.edu;
+    ssl_certificate /etc/letsencrypt/live/exam.example.edu/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/exam.example.edu/privkey.pem;
+
+    # Reject untrusted Host headers before ANY route (including /health.php).
+    if ($http_host !~* "^exam\.example\.edu(:443)?$") { return 400; }
 
     location ~ ^/(config|database|includes|cli|\.git)(/|$) { deny all; }
     location ~ (^\.env|\.(sql|csv|log|env|local|lock|md|yml|yaml|bak|old|sh|bat|ps1)$) { deny all; }
 
     location / {
         proxy_pass http://127.0.0.1:8080;
-        proxy_set_header Host $host;
+        proxy_set_header Host exam.example.edu;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto https;
     }
 }
 ```

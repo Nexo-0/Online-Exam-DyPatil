@@ -131,10 +131,21 @@ function is_question_syllabus_eligible(array $rules, string $unit, string $topic
         return true;
     }
     $u = trim($unit);
-    if (!isset($rules[$u]) || !$rules[$u]['enabled']) {
+    $matchedRule = $rules[$u] ?? null;
+    if ($matchedRule === null) {
+        // Case-insensitive unit name fallback (consistent with topic matching)
+        $uLower = mb_strtolower($u);
+        foreach ($rules as $rName => $rCfg) {
+            if (mb_strtolower(trim((string) $rName)) === $uLower) {
+                $matchedRule = $rCfg;
+                break;
+            }
+        }
+    }
+    if ($matchedRule === null || !$matchedRule['enabled']) {
         return false;
     }
-    $allowed = $rules[$u]['allowed_topics'];
+    $allowed = $matchedRule['allowed_topics'];
     if ($allowed === null) {
         return true;
     }

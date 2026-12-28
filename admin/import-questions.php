@@ -2,18 +2,13 @@
 /**
  * Teacher Admin — Subject-Isolated Reusable Master Question Bank CSV Import & Replace.
  *
- * Supports two modes:
+ * Modes:
  *   - merge   : Adds new valid questions and explicitly confirmed eligible retired matches.
- *   - replace : Atomically retires the subject's current active bank (`status = 'inactive'`)
- *               before inserting valid new questions and reactivating confirmed eligible matches.
+ *               Matching active questions are reported as duplicates and skipped.
+ *   - replace : Atomically keeps confirmed overlapping active questions in-place (content/key
+ *               preserved), inserts valid new questions, reactivates confirmed eligible retired
+ *               questions, and retires ONLY active questions absent from the replacement CSV.
  *               Rolls back completely on any failure.
- *
- * Safe 3-Case Handling (preserves unique (subject_id, content_hash) & (course_code, content_hash)):
- *   - Case A: Matching ACTIVE question -> skipped as duplicate in merge mode; re-confirmed
- *             in-place without overwriting content/key in replace mode.
- *   - Case B: Matching INACTIVE/RETIRED question -> explicit teacher-confirmed reactivation
- *             if syllabus-eligible (original ID/content/key preserved); rejected if out-of-syllabus.
- *   - Case C: Brand new question -> validated (fields + active syllabus eligibility) and inserted.
  */
 declare(strict_types=1);
 
@@ -29,16 +24,68 @@ $subjects = $pdo->query('SELECT id, course_code, name FROM subjects WHERE is_act
 $selectedSubjectId = (int) ($_GET['subject'] ?? $_POST['subject_id'] ?? 0);
 $selectedMode = (($_GET['mode'] ?? $_POST['mode'] ?? 'merge') === 'replace') ? 'replace' : 'merge';
 
+// Support ?quiz=<id> routing by resolving the exam's subject_id automatically (BUG-Q-01)
+if ($selectedSubjectId <= 0 && !empty($_GET['quiz'])) {
+    $qLook = $pdo->prepare('SELECT subject_id FROM quizzes WHERE id = ? LIMIT 1');
+    $qLook->execute([(int) $_GET['quiz']]);
+    $resolvedSid = (int) $qLook->fetchColumn();
+    if ($resolvedSid > 0) {
+        $selectedSubjectId = $resolvedSid;
+    }
+}
+
 function normalize_csv_header(string $h): string
 {
     $h = preg_replace('/^\xEF\xBB\xBF/', '', $h) ?? $h;
     return strtolower(trim(str_replace([' ', '-'], '_', $h)));
 }
 
+function strip_utf8_bom(string $s): string
+{
+    return preg_replace('/^\xEF\xBB\xBF/', '', $s) ?? $s;
+}
+
 function normalize_question_hash(string $q): string
 {
     $norm = preg_replace('/\s+/u', ' ', mb_strtolower(trim($q))) ?? '';
     return hash('sha256', $norm);
+}
+
+/**
+ * Secondary punctuation/smart-quote-collapsed hash used strictly to flag
+ * possible near-duplicates for human review (never silently drops questions).
+ */
+function normalize_question_punct_hash(string $q): string
+{
+    $s = str_replace(
+        ["\xE2\x80\x98", "\xE2\x80\x99", "\xE2\x80\x9C", "\xE2\x80\x9D", "\xC2\xA0"],
+        ["'", "'", '"', '"', ' '],
+        mb_strtolower(trim($q))
+    );
+    $s = preg_replace('/[^a-z0-9]+/u', ' ', $s) ?? '';
+    $s = trim(preg_replace('/\s+/u', ' ', $s) ?? '');
+    return hash('sha256', $s);
+}
+
+function csv_subject_matches(string $rawSubject, array $subjectRow): bool
+{
+    $s = mb_strtolower(trim($rawSubject));
+    if ($s === '') {
+        return true; // Optional column when blank — inherits selected canonical subject
+    }
+    $code = mb_strtolower(trim((string) $subjectRow['course_code']));
+    $name = mb_strtolower(trim((string) $subjectRow['name']));
+    $combined = $name . ' (' . $code . ')';
+    $combinedRev = $code . ' - ' . $name;
+
+    if ($s === $code || $s === $name || $s === $combined || $s === $combinedRev) {
+        return true;
+    }
+    // Accept strings that explicitly contain this exact course code as a whole token
+    if ($code !== '' && preg_match('/(?<![a-z0-9])' . preg_quote($code, '/') . '(?![a-z0-9])/i', $s)) {
+        return true;
+    }
+    return false;
 }
 
 function validate_subject_csv(string $tmpPath, PDO $pdo, array $subjectRow, string $mode = 'merge'): array
@@ -61,7 +108,8 @@ function validate_subject_csv(string $tmpPath, PDO $pdo, array $subjectRow, stri
     $syllabusRules = get_subject_syllabus_rules($pdo, $subId);
 
     $existingByHash = [];
-    $currentActiveCount = 0;
+    $existingByPunct = [];
+    $currentActiveIds = [];
     $exStmt = $pdo->prepare('
         SELECT id, status, content_hash, question, option_a, option_b, option_c, option_d,
                correct_answer, unit, topic, difficulty, marks
@@ -70,29 +118,41 @@ function validate_subject_csv(string $tmpPath, PDO $pdo, array $subjectRow, stri
     ');
     $exStmt->execute([$subId]);
     foreach ($exStmt->fetchAll() as $ex) {
-        if ($ex['status'] === 'active') $currentActiveCount++;
+        $eid = (int) $ex['id'];
+        if ($ex['status'] === 'active') {
+            $currentActiveIds[$eid] = true;
+        }
         $existingByHash[(string) $ex['content_hash']] = $ex;
         $normHash = normalize_question_hash((string) $ex['question']);
         if (!isset($existingByHash[$normHash])) {
             $existingByHash[$normHash] = $ex;
         }
+        $pHash = normalize_question_punct_hash((string) $ex['question']);
+        if (!isset($existingByPunct[$pHash])) {
+            $existingByPunct[$pHash] = $ex;
+        }
     }
 
     $idx = array_flip($headers);
-    $seen = [];
+    $seenExact = [];
+    $seenPunct = [];
     $newValid = [];
+    $keepActive = [];
     $activeDupes = [];
     $retiredEligible = [];
     $rejected = [];
+    $warnings = [];
     $rowNum = 1;
     $letters = ['A', 'B', 'C', 'D'];
     $letterMap = ['a'=>0,'b'=>1,'c'=>2,'d'=>3,'option_a'=>0,'option_b'=>1,'option_c'=>2,'option_d'=>3,'1'=>0,'2'=>1,'3'=>2,'4'=>3];
+    $validActiveStatus = ['1', 'active', 'yes', 'enabled'];
+    $validInactiveStatus = ['0', 'inactive', 'no', 'disabled'];
 
     while (($row = fgetcsv($fp)) !== false) {
         $rowNum++;
-        if (!array_filter($row, fn($c) => trim((string) $c) !== '')) continue;
+        if (!array_filter($row, fn($c) => trim(strip_utf8_bom((string) $c)) !== '')) continue;
 
-        $get = fn(string $c): string => isset($idx[$c], $row[$idx[$c]]) ? trim((string) $row[$idx[$c]]) : '';
+        $get = fn(string $c): string => isset($idx[$c], $row[$idx[$c]]) ? trim(strip_utf8_bom((string) $row[$idx[$c]])) : '';
         $q = clean_multiline($get('question'), 2000);
         $oa = clean_string($get('option_a'), 500);
         $ob = clean_string($get('option_b'), 500);
@@ -100,16 +160,54 @@ function validate_subject_csv(string $tmpPath, PDO $pdo, array $subjectRow, stri
         $od = clean_string($get('option_d'), 500);
         $ansRaw = trim($get('correct_answer'));
         $exp = clean_multiline($get('explanation'), 2000);
+        $csvSubjectRaw = $get('subject');
         $subjectLabel = $subjectRow['name'] . ' (' . $subjectRow['course_code'] . ')';
         $unit = clean_string($get('unit') ?: 'General', 100);
         $topic = clean_string($get('topic') ?: 'General', 150);
-        $diff = strtolower(clean_string($get('difficulty') ?: 'medium', 20));
-        $marks = max(1, min(100, (int) ($get('marks') ?: 1)));
-        $status = in_array(strtolower(clean_string($get('status') ?: 'active', 20)), ['0','inactive','no','disabled'], true) ? 'inactive' : 'active';
+        $diffRaw = strtolower(trim($get('difficulty')));
+        $marksRaw = trim($get('marks'));
+        $statusRaw = strtolower(trim($get('status')));
 
         $errs = [];
+        $rowWarns = [];
+
         if (mb_strlen($q) < 5) $errs[] = 'Question text must be at least 5 characters.';
         if ($oa === '' || $ob === '' || $oc === '' || $od === '') $errs[] = 'All four options (A–D) are required.';
+
+        // Validate subject column when supplied (BUG-CSV-02)
+        if ($csvSubjectRaw !== '' && !csv_subject_matches($csvSubjectRaw, $subjectRow)) {
+            $errs[] = "Subject mismatch: CSV specifies '{$csvSubjectRaw}', expected {$subjectRow['course_code']} ({$subjectRow['name']}).";
+        }
+
+        // Strict validation for difficulty, marks, and status (no silent coercion — BUG-CSV-03)
+        $diff = 'medium';
+        if ($diffRaw !== '') {
+            if (!in_array($diffRaw, ['easy', 'medium', 'hard'], true)) {
+                $errs[] = "Invalid difficulty '{$diffRaw}' (use easy, medium, or hard).";
+            } else {
+                $diff = $diffRaw;
+            }
+        }
+
+        $marks = 1.00;
+        if ($marksRaw !== '') {
+            if (!is_numeric($marksRaw) || (float) $marksRaw < 0.25 || (float) $marksRaw > 100.0) {
+                $errs[] = "Invalid marks '{$marksRaw}' (use a number between 0.25 and 100).";
+            } else {
+                $marks = round((float) $marksRaw, 2);
+            }
+        }
+
+        $status = 'active';
+        if ($statusRaw !== '') {
+            if (in_array($statusRaw, $validActiveStatus, true)) {
+                $status = 'active';
+            } elseif (in_array($statusRaw, $validInactiveStatus, true)) {
+                $status = 'inactive';
+            } else {
+                $errs[] = "Invalid status '{$statusRaw}' (use active or inactive).";
+            }
+        }
 
         $opts = [$oa, $ob, $oc, $od];
         $cIdx = -1;
@@ -122,28 +220,38 @@ function validate_subject_csv(string $tmpPath, PDO $pdo, array $subjectRow, stri
             }
         }
         if ($cIdx < 0) $errs[] = 'Invalid correct_answer (use A, B, C, D or exact option text).';
-        if (!in_array($diff, ['easy', 'medium', 'hard'], true)) $diff = 'medium';
         $cLetter = $cIdx >= 0 ? $letters[$cIdx] : '';
 
         $hash = normalize_question_hash($q);
+        $pHash = normalize_question_punct_hash($q);
         $baseEntry = [
             'row' => $rowNum, 'question' => $q, 'option_a' => $oa, 'option_b' => $ob,
             'option_c' => $oc, 'option_d' => $od, 'correct_answer' => $cLetter,
             'explanation' => $exp, 'subject' => $subjectLabel, 'unit' => $unit, 'topic' => $topic,
             'difficulty' => $diff, 'marks' => $marks, 'status' => $status, 'hash' => $hash,
+            'warnings' => [],
         ];
 
-        if (isset($seen[$hash])) {
-            $baseEntry['errors'] = ['Duplicate within CSV file.'];
+        if (isset($seenExact[$hash])) {
+            $baseEntry['errors'] = ['Duplicate within CSV file (exact match to row ' . $seenExact[$hash] . ').'];
             $rejected[] = $baseEntry;
             continue;
         }
-        $seen[$hash] = true;
+        $seenExact[$hash] = $rowNum;
 
         if ($errs) {
             $baseEntry['errors'] = $errs;
             $rejected[] = $baseEntry;
             continue;
+        }
+
+        // Flag near-duplicate (punctuation / smart-quote variation) for human review WITHOUT discarding!
+        if (isset($seenPunct[$pHash])) {
+            $w = "Possible near-duplicate of CSV row {$seenPunct[$pHash]} (differs only by punctuation/quotes).";
+            $rowWarns[] = $w;
+            $warnings[] = "Row {$rowNum}: {$w}";
+        } else {
+            $seenPunct[$pHash] = $rowNum;
         }
 
         if (isset($existingByHash[$hash])) {
@@ -155,10 +263,31 @@ function validate_subject_csv(string $tmpPath, PDO $pdo, array $subjectRow, stri
             $isElig = is_question_syllabus_eligible($syllabusRules, $exUnit, $exTopic);
 
             if ($exStatus === 'active') {
+                $contentDiffers = (
+                    trim((string) $ex['option_a']) !== $oa
+                    || trim((string) $ex['option_b']) !== $ob
+                    || trim((string) $ex['option_c']) !== $oc
+                    || trim((string) $ex['option_d']) !== $od
+                    || strtoupper(trim((string) $ex['correct_answer'])) !== $cLetter
+                );
                 $baseEntry['existing_id'] = $exId;
                 $baseEntry['existing_unit'] = $exUnit;
                 $baseEntry['existing_topic'] = $exTopic;
                 $baseEntry['is_eligible'] = $isElig;
+                $baseEntry['content_differs'] = $contentDiffers;
+                $baseEntry['warnings'] = $rowWarns;
+
+                if ($mode === 'replace') {
+                    // BUG-CSV-01 FIX: in Replace mode, matching active questions are RETAINED in-place!
+                    if (!$isElig) {
+                        $baseEntry['errors'] = ["Matches active question #{$exId}, but {$exUnit} / {$exTopic} is outside the active syllabus scope (will be retired if not eligible)."];
+                        $rejected[] = $baseEntry;
+                    } else {
+                        $keepActive[] = $baseEntry;
+                    }
+                    continue;
+                }
+
                 $baseEntry['errors'] = ["Active duplicate already exists in this subject bank (ID #{$exId})."];
                 $activeDupes[] = $baseEntry;
                 continue;
@@ -186,28 +315,49 @@ function validate_subject_csv(string $tmpPath, PDO $pdo, array $subjectRow, stri
             $baseEntry['existing_topic'] = $exTopic;
             $baseEntry['existing_key'] = strtoupper((string) $ex['correct_answer']);
             $baseEntry['content_differs'] = $contentDiffers;
+            $baseEntry['warnings'] = $rowWarns;
             $retiredEligible[] = $baseEntry;
             continue;
         }
 
-        // Case C: Completely new question -> enforce active syllabus eligibility
+        // Brand-new question checks
+        if ($status === 'inactive') {
+            $baseEntry['errors'] = ["New question marked 'inactive'. Brand new imports must have status 'active' (use Retire in Subjects to archive existing questions)."];
+            $rejected[] = $baseEntry;
+            continue;
+        }
         if (!is_question_syllabus_eligible($syllabusRules, $unit, $topic)) {
             $baseEntry['errors'] = ["New question unit/topic ({$unit} / {$topic}) is outside the active syllabus scope."];
             $rejected[] = $baseEntry;
             continue;
         }
+        if (isset($existingByPunct[$pHash])) {
+            $exP = $existingByPunct[$pHash];
+            $w = "Possible near-duplicate of existing DB question #{$exP['id']} ({$exP['status']}, differs only by punctuation/quotes).";
+            $rowWarns[] = $w;
+            $warnings[] = "Row {$rowNum}: {$w}";
+        }
+        $baseEntry['warnings'] = $rowWarns;
         $newValid[] = $baseEntry;
     }
     fclose($fp);
 
+    $keepIds = array_map(fn($r) => (int) $r['existing_id'], $keepActive);
+    $retireAbsentIds = $mode === 'replace'
+        ? array_values(array_diff(array_keys($currentActiveIds), $keepIds))
+        : [];
+
     return [
         'mode'                 => $mode,
-        'current_active_count' => $currentActiveCount,
-        'total'                => count($newValid) + count($activeDupes) + count($retiredEligible) + count($rejected),
+        'current_active_count' => count($currentActiveIds),
+        'retire_absent_count'  => count($retireAbsentIds),
+        'total'                => count($newValid) + count($keepActive) + count($activeDupes) + count($retiredEligible) + count($rejected),
         'new_valid'            => $newValid,
+        'keep_active'          => $keepActive,
         'active_dupes'         => $activeDupes,
         'retired_eligible'     => $retiredEligible,
         'rejected'             => $rejected,
+        'warnings'             => $warnings,
     ];
 }
 
@@ -216,7 +366,8 @@ $step = (string) ($_POST['step'] ?? 'form');
 $postImportNew = true;
 $postConfirmReact = false;
 $postConfirmReplace = false;
-$postReactIds = null; // null = default all checked on initial preview
+$postReactIds = null;
+$postKeepIds = null;
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $step === 'preview') {
     verify_csrf();
@@ -268,16 +419,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $step === 'preview') {
         $postConfirmReact   = !empty($_POST['confirm_reactivate']);
         $postConfirmReplace = !empty($_POST['confirm_replace']);
         $submittedReactIds  = array_values(array_unique(array_map('intval', $_POST['reactivate_ids'] ?? [])));
+        $submittedKeepIds   = array_values(array_unique(array_map('intval', $_POST['keep_active_ids'] ?? [])));
         $postReactIds       = $submittedReactIds;
+        $postKeepIds        = $submittedKeepIds;
 
-        // Whitelist reactivation IDs strictly against previewed eligible retired rows
         $allowedRetiredIds = array_map(fn($r) => (int) $r['existing_id'], $preview['retired_eligible'] ?? []);
         $selectedRetiredIds = array_values(array_intersect($submittedReactIds, $allowedRetiredIds));
+        $allowedKeepIds = array_map(fn($r) => (int) $r['existing_id'], $preview['keep_active'] ?? []);
+        $selectedKeepIds = array_values(array_intersect($submittedKeepIds, $allowedKeepIds));
         $newRows = ($postImportNew && !empty($preview['new_valid'])) ? $preview['new_valid'] : [];
 
-        // UX + Server-side validation (clear, accurate messages — keep preview visible on error!)
-        if (!$newRows && !$selectedRetiredIds) {
-            $errors[] = 'Select at least one question to import or reactivate.';
+        if (!$newRows && !$selectedRetiredIds && !$selectedKeepIds) {
+            $errors[] = 'Select at least one question to import, keep active, or reactivate.';
         } elseif ($selectedRetiredIds && !$postConfirmReact) {
             $rc = count($selectedRetiredIds);
             $noun = $rc === 1 ? 'retired question' : 'retired questions';
@@ -288,22 +441,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $step === 'preview') {
             $syllabusRules = get_subject_syllabus_rules($pdo, $subId);
             $pdo->beginTransaction();
             try {
-                $retiredPrevious = 0;
+                $retiredAbsent = 0;
                 $inserted = 0;
                 $reactivated = 0;
+                $keptActive = 0;
 
-                // Replace mode: retire ALL current active questions for this subject FIRST (inside transaction!)
+                // Replace mode: retire ONLY active questions NOT selected to keep (preserves matching active IDs/keys!)
                 if ($mode === 'replace') {
-                    $cntSt = $pdo->prepare("SELECT COUNT(*) FROM master_questions WHERE subject_id = ? AND status = 'active' FOR UPDATE");
-                    $cntSt->execute([$subId]);
-                    $retiredPrevious = (int) $cntSt->fetchColumn();
-                    if ($retiredPrevious > 0) {
-                        $pdo->prepare("UPDATE master_questions SET status = 'inactive', updated_by = ? WHERE subject_id = ? AND status = 'active'")
-                            ->execute([$admin['id'], $subId]);
+                    $lockSt = $pdo->prepare("SELECT id FROM master_questions WHERE subject_id = ? AND status = 'active' FOR UPDATE");
+                    $lockSt->execute([$subId]);
+                    $activeNowIds = array_map('intval', $lockSt->fetchAll(PDO::FETCH_COLUMN));
+                    $keptActive = count(array_intersect($activeNowIds, $selectedKeepIds));
+                    $toRetire = array_values(array_diff($activeNowIds, $selectedKeepIds));
+                    if ($toRetire) {
+                        $phR = implode(',', array_fill(0, count($toRetire), '?'));
+                        $updRet = $pdo->prepare("UPDATE master_questions SET status = 'inactive', updated_by = ? WHERE subject_id = ? AND id IN ($phR)");
+                        $updRet->execute(array_merge([$admin['id'], $subId], $toRetire));
+                        $retiredAbsent = count($toRetire);
                     }
                 }
 
-                // Case C: Insert valid new questions (re-verifying syllabus eligibility inside transaction!)
                 if ($newRows) {
                     $ins = $pdo->prepare('
                         INSERT INTO master_questions
@@ -318,13 +475,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $step === 'preview') {
                         $ins->execute([
                             $subId, $code, $it['question'], $it['option_a'], $it['option_b'], $it['option_c'], $it['option_d'],
                             $it['correct_answer'], $it['explanation'] ?: null, $it['subject'], $it['unit'], $it['topic'],
-                            $it['difficulty'], $it['marks'], $it['status'], $it['hash'], $admin['id'], $admin['id'],
+                            $it['difficulty'], (float) $it['marks'], 'active', $it['hash'], $admin['id'], $admin['id'],
                         ]);
                         $inserted++;
                     }
                 }
 
-                // Case B1: Explicitly confirmed reactivation of existing retired rows (NO content/key overwrite!)
                 if ($selectedRetiredIds) {
                     $selRetired = $pdo->prepare("SELECT id, unit, topic, status FROM master_questions WHERE id = ? AND subject_id = ? FOR UPDATE");
                     $updReact = $pdo->prepare("UPDATE master_questions SET status = 'active', updated_by = ? WHERE id = ? AND subject_id = ? AND status = 'inactive'");
@@ -346,22 +502,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $step === 'preview') {
                 unset($_SESSION['_master_csv_preview']);
                 $auditAction = $mode === 'replace' ? 'subject_bank_replaced' : 'subject_csv_committed';
                 audit_log($admin, $auditAction, 'subject', $subId,
-                    $mode === 'replace' ? ['previous_active' => $retiredPrevious] : null,
+                    $mode === 'replace' ? ['previous_active' => (int) ($preview['current_active_count'] ?? 0)] : null,
                     [
                         'course_code'    => $code,
                         'filename'       => $preview['filename'],
                         'mode'           => $mode,
-                        'retired_count'  => $retiredPrevious,
+                        'kept_active'    => $keptActive,
+                        'retired_count'  => $retiredAbsent,
                         'inserted_new'   => $inserted,
                         'reactivated'    => $reactivated,
                         'skipped_active' => count($preview['active_dupes'] ?? []),
                         'rejected'       => count($preview['rejected'] ?? []),
                     ]
                 );
-                $prefix = $mode === 'replace' ? "Replaced active bank for Subject {$code} ({$retiredPrevious} previous active retired): " : "Committed to Subject {$code}: ";
-                flash('success', $prefix . "{$inserted} new inserted, {$reactivated} retired reactivated (content & keys preserved), "
-                    . count($preview['active_dupes'] ?? []) . ' active duplicate(s) skipped, '
-                    . count($preview['rejected'] ?? []) . ' rejected.');
+                if ($mode === 'replace') {
+                    flash('success', "Replaced active bank for Subject {$code}: {$keptActive} kept active, {$inserted} new inserted, {$reactivated} retired reactivated, {$retiredAbsent} absent active retired, " . count($preview['rejected'] ?? []) . ' rejected.');
+                } else {
+                    flash('success', "Committed to Subject {$code}: {$inserted} new inserted, {$reactivated} retired reactivated (content & keys preserved), "
+                        . count($preview['active_dupes'] ?? []) . ' active duplicate(s) skipped, '
+                        . count($preview['rejected'] ?? []) . ' rejected.');
+                }
                 redirect('admin/subjects.php?subject=' . $subId);
             } catch (Throwable $e) {
                 $pdo->rollBack();
@@ -383,7 +543,7 @@ include __DIR__ . '/_nav.php';
       <div class="dypp-eyebrow mb-1">Subject-Isolated Repository</div>
       <h3 class="mb-0"><?= $selectedMode === 'replace' ? 'Replace Subject Question Bank' : 'CSV Question Bank Import' ?></h3>
       <p class="text-muted small mb-0">
-        Handles new inserts, active duplicates, and explicit reactivation of retired in-syllabus questions while preserving unique constraints and historical IDs.
+        Populates the reusable master bank with strict validation, near-duplicate review warnings, and safe merge/replace handling.
       </p>
     </div>
     <a href="<?= e(base_url('admin/template-csv.php')) ?>" class="btn btn-outline-primary">
@@ -421,7 +581,7 @@ include __DIR__ . '/_nav.php';
             </label>
             <label class="p-2 px-3 rounded border border-warning d-flex align-items-start gap-2">
               <input type="radio" class="form-check-input mt-1" name="mode" value="replace" <?= $selectedMode === 'replace' ? 'checked' : '' ?>>
-              <span class="small"><strong>Replace Active Question Bank</strong> — Atomically retires the subject's current active bank (<code>status = inactive</code>) and applies the new CSV (new inserts + confirmed eligible retired matches). Historical IDs &amp; snapshots remain untouched.</span>
+              <span class="small"><strong>Replace Active Question Bank</strong> — Retains matching active questions in-place, inserts new eligible questions, reactivates confirmed eligible retired matches, and retires ONLY active questions absent from the uploaded CSV.</span>
             </label>
           </div>
         </div>
@@ -436,10 +596,13 @@ include __DIR__ . '/_nav.php';
   <?php else:
     $isReplace = ($preview['mode'] ?? 'merge') === 'replace';
     $curActCnt = (int) ($preview['current_active_count'] ?? 0);
-    $newCnt = count($preview['new_valid']);
-    $retCnt = count($preview['retired_eligible']);
-    $dupCnt = count($preview['active_dupes']);
-    $rejCnt = count($preview['rejected']);
+    $retAbsCnt = (int) ($preview['retire_absent_count'] ?? 0);
+    $newCnt = count($preview['new_valid'] ?? []);
+    $keepCnt = count($preview['keep_active'] ?? []);
+    $retCnt = count($preview['retired_eligible'] ?? []);
+    $dupCnt = count($preview['active_dupes'] ?? []);
+    $rejCnt = count($preview['rejected'] ?? []);
+    $warns = $preview['warnings'] ?? [];
   ?>
     <form method="post" id="csvCommitForm">
       <?= csrf_field() ?>
@@ -455,25 +618,45 @@ include __DIR__ . '/_nav.php';
           <a href="<?= e(base_url('admin/import-questions.php?subject=' . (int) $preview['subject_id'] . ($isReplace ? '&mode=replace' : ''))) ?>" class="btn btn-sm btn-outline-secondary">Upload Different File</a>
         </div>
 
-        <div class="row g-3 mb-4">
+        <div class="row g-2 mb-4">
           <div class="col-6 col-md"><div class="p-3 rounded bg-soft text-center"><div class="stat-label">Total</div><div class="fs-4 fw-bold tabular-nums"><?= (int) $preview['total'] ?></div></div></div>
-          <div class="col-6 col-md"><div class="p-3 rounded bg-soft text-center"><div class="stat-label">New Valid</div><div class="fs-4 fw-bold text-success tabular-nums"><?= $newCnt ?></div></div></div>
-          <div class="col-6 col-md"><div class="p-3 rounded bg-soft text-center"><div class="stat-label">Retired (Eligible)</div><div class="fs-4 fw-bold text-primary tabular-nums"><?= $retCnt ?></div></div></div>
-          <div class="col-6 col-md"><div class="p-3 rounded bg-soft text-center"><div class="stat-label">Active Dupes</div><div class="fs-4 fw-bold text-warning tabular-nums"><?= $dupCnt ?></div></div></div>
-          <div class="col-6 col-md"><div class="p-3 rounded bg-soft text-center"><div class="stat-label">Rejected / Out-of-Syllabus</div><div class="fs-4 fw-bold text-danger tabular-nums"><?= $rejCnt ?></div></div></div>
+          <div class="col-6 col-md"><div class="p-3 rounded bg-soft text-center"><div class="stat-label">New to Insert</div><div class="fs-4 fw-bold text-success tabular-nums"><?= $newCnt ?></div></div></div>
+          <?php if ($isReplace): ?>
+            <div class="col-6 col-md"><div class="p-3 rounded bg-soft text-center"><div class="stat-label">Keep Active</div><div class="fs-4 fw-bold text-info tabular-nums"><?= $keepCnt ?></div></div></div>
+          <?php endif; ?>
+          <div class="col-6 col-md"><div class="p-3 rounded bg-soft text-center"><div class="stat-label">Retired (Reactivate)</div><div class="fs-4 fw-bold text-primary tabular-nums"><?= $retCnt ?></div></div></div>
+          <?php if ($isReplace): ?>
+            <div class="col-6 col-md"><div class="p-3 rounded bg-soft text-center"><div class="stat-label">Will Retire (Absent)</div><div class="fs-4 fw-bold text-warning tabular-nums"><?= $retAbsCnt ?></div></div></div>
+          <?php else: ?>
+            <div class="col-6 col-md"><div class="p-3 rounded bg-soft text-center"><div class="stat-label">Active Dupes</div><div class="fs-4 fw-bold text-warning tabular-nums"><?= $dupCnt ?></div></div></div>
+          <?php endif; ?>
+          <div class="col-6 col-md"><div class="p-3 rounded bg-soft text-center"><div class="stat-label">Rejected</div><div class="fs-4 fw-bold text-danger tabular-nums"><?= $rejCnt ?></div></div></div>
         </div>
+
+        <?php if ($warns): ?>
+          <div class="alert alert-warning small mb-4">
+            <div class="fw-bold mb-1"><i class="bi bi-exclamation-circle me-1"></i> Near-Duplicate Review Warnings (<?= count($warns) ?>)</div>
+            <div class="text-muted mb-1">These rows were <strong>not</strong> auto-rejected — review them before committing.</div>
+            <ul class="mb-0 ps-3">
+              <?php foreach (array_slice($warns, 0, 15) as $w): ?><li><?= e($w) ?></li><?php endforeach; ?>
+              <?php if (count($warns) > 15): ?><li>…and <?= count($warns) - 15 ?> more warning(s).</li><?php endif; ?>
+            </ul>
+          </div>
+        <?php endif; ?>
 
         <?php if ($isReplace): ?>
           <div class="alert alert-warning small mb-4">
             <div class="fw-bold mb-1"><i class="bi bi-arrow-repeat me-1"></i> Atomic Replacement Confirmation</div>
             <p class="mb-2">
-              Committing will first retire all <strong><?= $curActCnt ?> currently active question(s)</strong> in Subject <?= e($preview['course_code']) ?>
-              (setting <code>status = 'inactive'</code> — zero rows deleted, snapshots and historical attempts untouched), then apply your selected new inserts and confirmed eligible retired reactivations in a single transaction.
+              Current active bank: <strong><?= $curActCnt ?></strong>.
+              Committing will <strong>retain <?= $keepCnt ?> matching active question(s)</strong> in-place,
+              <strong>retire <?= $retAbsCnt ?> absent active question(s)</strong> (<code>status = 'inactive'</code> — zero rows deleted),
+              and apply your selected new inserts and confirmed retired reactivations in one transaction.
             </p>
             <div class="form-check">
               <input class="form-check-input" type="checkbox" name="confirm_replace" id="confirmReplaceChk" value="1" <?= $postConfirmReplace ? 'checked' : '' ?>>
               <label class="form-check-label fw-semibold" for="confirmReplaceChk">
-                I confirm retiring all <?= $curActCnt ?> currently active question(s) in <?= e($preview['course_code']) ?> and replacing them with my selections below.
+                I confirm executing this atomic replacement for Subject <?= e($preview['course_code']) ?>.
               </label>
             </div>
           </div>
@@ -486,6 +669,31 @@ include __DIR__ . '/_nav.php';
               <label class="form-check-label fw-semibold" for="importNewChk">
                 Insert <?= $newCnt ?> brand new eligible question(s) into Subject <?= e($preview['course_code']) ?>
               </label>
+            </div>
+          </div>
+        <?php endif; ?>
+
+        <?php if ($isReplace && $keepCnt > 0): ?>
+          <div class="mb-4">
+            <h6 class="fw-bold text-info small mb-2">Existing Active Questions to Retain In-Place (<?= $keepCnt ?>)</h6>
+            <div class="table-responsive border rounded" style="max-height:240px">
+              <table class="table table-sm align-middle mb-0">
+                <thead class="sticky-top"><tr><th style="width:36px"></th><th>Row</th><th>DB ID</th><th>Question</th><th>Note</th></tr></thead>
+                <tbody>
+                  <?php foreach ($preview['keep_active'] as $ka):
+                    $kid = (int) $ka['existing_id'];
+                    $kChecked = ($postKeepIds === null) ? true : in_array($kid, $postKeepIds, true);
+                  ?>
+                    <tr>
+                      <td><input type="checkbox" class="form-check-input keep-chk" name="keep_active_ids[]" value="<?= $kid ?>" <?= $kChecked ? 'checked' : '' ?>></td>
+                      <td class="small tabular-nums"><?= (int) $ka['row'] ?></td>
+                      <td class="small tabular-nums fw-semibold">#<?= $kid ?></td>
+                      <td class="small"><?= e(mb_substr($ka['question'], 0, 95)) ?></td>
+                      <td class="small"><?= !empty($ka['content_differs']) ? '<span class="badge bg-warning text-dark">DB content kept</span>' : '<span class="badge bg-light text-dark border">Exact match</span>' ?></td>
+                    </tr>
+                  <?php endforeach; ?>
+                </tbody>
+              </table>
             </div>
           </div>
         <?php endif; ?>
@@ -525,7 +733,7 @@ include __DIR__ . '/_nav.php';
                       <td class="small text-muted"><?= e(explode(' - ', $re['existing_unit'])[0]) ?> · <?= e($re['existing_topic']) ?></td>
                       <td class="small">
                         <?php if (!empty($re['content_differs'])): ?>
-                          <span class="badge bg-warning text-dark" title="Stored DB content/key differs from CSV; reactivation keeps existing DB record intact.">DB content kept</span>
+                          <span class="badge bg-warning text-dark">DB content kept</span>
                         <?php else: ?>
                           <span class="badge bg-light text-dark border">Exact match</span>
                         <?php endif; ?>
@@ -579,23 +787,22 @@ include __DIR__ . '/_nav.php';
           </div>
         <?php endif; ?>
 
-        <?php if ($newCnt > 0 || $retCnt > 0): ?>
+        <?php if ($newCnt > 0 || $retCnt > 0 || ($isReplace && $keepCnt > 0)): ?>
           <button type="submit" class="btn btn-primary btn-lg">
             <i class="bi bi-check2-all me-1"></i> <?= $isReplace ? 'Replace Active Bank in ' . e($preview['course_code']) : 'Commit Selected Changes to ' . e($preview['course_code']) ?>
           </button>
         <?php else: ?>
-          <div class="alert alert-secondary small mb-0">No new questions or eligible retired questions found to import.</div>
+          <div class="alert alert-secondary small mb-0">No new, retained, or eligible retired questions found to apply.</div>
         <?php endif; ?>
       </div>
     </form>
 
     <script>
-    (() => {
-      // Strictly targets ONLY eligible retired-question row checkboxes (.ret-chk)
+    window.addEventListener('DOMContentLoaded', () => {
       const chks = () => Array.from(document.querySelectorAll('.ret-chk'));
       document.getElementById('selAllRetBtn')?.addEventListener('click', () => chks().forEach(c => { c.checked = true; }));
       document.getElementById('clrAllRetBtn')?.addEventListener('click', () => chks().forEach(c => { c.checked = false; }));
-    })();
+    });
     </script>
   <?php endif; ?>
 </div>

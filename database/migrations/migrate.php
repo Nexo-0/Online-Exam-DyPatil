@@ -36,6 +36,7 @@ $files = [
     __DIR__ . '/008_syllabus_scope.sql',
     __DIR__ . '/009_interruption_idempotency.sql',
     __DIR__ . '/010_passing_marks_and_subject_fix.sql',
+    __DIR__ . '/011_decimal_question_marks.sql',
 ];
 
 try {

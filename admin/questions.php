@@ -33,11 +33,17 @@ if (!$quiz) {
 }
 
 $hasMeta = db_has_column('questions', 'explanation') && db_has_column('questions', 'is_active');
-$quizImmutable = ((int) ($quiz['is_published'] ?? 0) === 1) || !empty($quiz['is_locked_snapshot']);
+$attCountStmt = $pdo->prepare('SELECT COUNT(*) FROM attempts WHERE quiz_id = ?');
+$attCountStmt->execute([$quizId]);
+$quizAttemptCount = (int) $attCountStmt->fetchColumn();
+$quizImmutable = ((int) ($quiz['is_published'] ?? 0) === 1) || !empty($quiz['is_locked_snapshot']) || $quizAttemptCount > 0;
+$csvImportUrl = !empty($quiz['subject_id'])
+    ? base_url('admin/import-questions.php?subject=' . (int) $quiz['subject_id'])
+    : base_url('admin/import-questions.php?quiz=' . $quizId);
 
-// Block mutations (including POST requests) on published or locked-snapshot exams for Teacher Admin
+// Block mutations (including POST requests) on published, snapshot-locked, or attempted exams
 if ($quizImmutable && in_array($action, ['toggle_active', 'delete', 'new', 'edit'], true) && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    flash('error', 'This examination is published or snapshot-locked. Teacher Admins cannot modify its questions or correct answers.');
+    flash('error', 'This examination snapshot is locked. Teacher Admins cannot modify its questions or correct answers.');
     redirect('admin/questions.php?quiz=' . $quizId);
 }
 
@@ -99,7 +105,7 @@ if ($action === 'new' || $action === 'edit') {
         'unit'        => $editing['unit'] ?? '',
         'topic'       => $editing['topic'] ?? '',
         'difficulty'  => $editing['difficulty'] ?? 'medium',
-        'marks'       => (int) ($editing['marks'] ?? 1),
+        'marks'       => round((float) ($editing['marks'] ?? 1), 2),
         'is_active'   => isset($editing['is_active']) ? (int) $editing['is_active'] : 1,
         'opts'        => $opts ?: [
             ['id' => 0, 'text' => '', 'is_correct' => 1],
@@ -123,7 +129,7 @@ if ($action === 'new' || $action === 'edit') {
         $form['unit']        = clean_string($_POST['unit'] ?? '', 80);
         $form['topic']       = clean_string($_POST['topic'] ?? '', 100);
         $form['difficulty']  = in_array($_POST['difficulty'] ?? '', ['easy', 'medium', 'hard'], true) ? $_POST['difficulty'] : 'medium';
-        $form['marks']       = max(1, min(20, (int) ($_POST['marks'] ?? 1)));
+        $form['marks']       = round(max(0.25, min(100.0, (float) ($_POST['marks'] ?? 1))), 2);
         $form['is_active']   = isset($_POST['is_active']) ? 1 : 0;
         $optTexts            = $_POST['opt_text'] ?? [];
 
@@ -305,7 +311,7 @@ if ($action === 'new' || $action === 'edit') {
             </div>
             <div class="col-md-3">
               <label class="form-label">Marks</label>
-              <input type="number" class="form-control" name="marks" min="1" max="20" value="<?= (int) $form['marks'] ?>">
+              <input type="number" step="0.25" class="form-control" name="marks" min="0.25" max="100" value="<?= e(format_score($form['marks'])) ?>">
               <?php if ($hasMeta): ?>
                 <div class="form-check mt-3">
                   <input class="form-check-input" type="checkbox" name="is_active" id="activeChk" <?= !empty($form['is_active']) ? 'checked' : '' ?>>
@@ -340,21 +346,44 @@ include __DIR__ . '/_nav.php';
   <a href="<?= e(base_url('admin/quizzes.php')) ?>" class="small text-decoration-none text-muted">&larr; Back to examinations</a>
   <div class="page-header mt-2">
     <div>
-      <h3 class="mb-0"><?= e($quiz['title']) ?></h3>
-      <p class="text-muted small mb-0"><?= count($questions) ?> question(s) &middot; <?= (int) $quiz['duration_minutes'] ?> min &middot; Passing: <?= (int) $quiz['passing_percent'] ?>%</p>
+      <h3 class="mb-0"><?= e($quiz['title']) ?><?php if ($quizImmutable): ?> <span class="badge bg-warning text-dark fs-6 align-middle ms-1"><i class="bi bi-lock-fill me-1"></i>Locked Snapshot</span><?php endif; ?></h3>
+      <?php
+        $passDisplay = ($quiz['passing_marks'] !== null && $quiz['passing_marks'] !== '')
+            ? format_score($quiz['passing_marks']) . ' / ' . format_score((int) ($quiz['expected_question_count'] ?? count($questions)) * (float) ($quiz['marks_per_question'] ?? 1)) . ' marks'
+            : ((int) $quiz['passing_percent']) . '% (legacy)';
+      ?>
+      <p class="text-muted small mb-0"><?= count($questions) ?> question(s) &middot; <?= !empty($quiz['duration_minutes']) ? (int) $quiz['duration_minutes'] . ' min' : 'Duration TBD' ?> &middot; Passing: <?= e($passDisplay) ?></p>
     </div>
     <div class="d-flex flex-wrap gap-2">
-      <a class="btn btn-outline-primary" href="<?= e(base_url('admin/import-questions.php?quiz=' . $quizId)) ?>"><i class="bi bi-upload me-1"></i> Bulk CSV Import</a>
-      <a class="btn btn-primary" href="<?= e(base_url('admin/questions.php?quiz=' . $quizId . '&action=new')) ?>"><i class="bi bi-plus-lg me-1"></i> Add Question</a>
+      <a class="btn btn-outline-dark" href="<?= e(base_url('admin/master-bank.php?quiz=' . $quizId)) ?>"><i class="bi bi-check2-square me-1"></i> Subject Question Bank</a>
+      <?php if (!$quizImmutable): ?>
+        <a class="btn btn-outline-primary" href="<?= e($csvImportUrl) ?>"><i class="bi bi-upload me-1"></i> Import to Subject Bank</a>
+        <a class="btn btn-primary" href="<?= e(base_url('admin/questions.php?quiz=' . $quizId . '&action=new')) ?>"><i class="bi bi-plus-lg me-1"></i> Add Question</a>
+      <?php endif; ?>
     </div>
   </div>
+
+  <?php if ($quizImmutable): ?>
+    <div class="alert alert-warning small">
+      <i class="bi bi-lock-fill me-1"></i>
+      <strong>Read-Only Snapshot:</strong> This examination is published, locked, or already has attempts. Questions and answer keys below cannot be edited or deleted.
+    </div>
+  <?php elseif (!empty($quiz['subject_id'])): ?>
+    <div class="alert alert-info small">
+      <i class="bi bi-info-circle me-1"></i>
+      This draft belongs to a subject-isolated bank. Recommended workflow: import reusable questions via <strong>Import to Subject Bank</strong>, then select &amp; lock them in <strong>Subject Question Bank</strong>.
+    </div>
+  <?php endif; ?>
 
   <div class="card overflow-hidden">
     <?php if (!$questions): ?>
       <div class="p-5 text-center text-muted">
         <i class="bi bi-list-check fs-1 opacity-50"></i>
-        <p class="mt-2 mb-3">No questions added yet. Add individually or upload a validated CSV bank.</p>
-        <a href="<?= e(base_url('admin/import-questions.php?quiz=' . $quizId)) ?>" class="btn btn-outline-primary btn-sm">Import CSV Question Bank</a>
+        <p class="mt-2 mb-3">No snapshot questions saved yet. Import questions into the subject bank, then select &amp; lock them for this exam.</p>
+        <div class="d-flex justify-content-center gap-2">
+          <a href="<?= e($csvImportUrl) ?>" class="btn btn-outline-primary btn-sm">Import Subject CSV</a>
+          <a href="<?= e(base_url('admin/master-bank.php?quiz=' . $quizId)) ?>" class="btn btn-primary btn-sm">Select &amp; Lock Questions</a>
+        </div>
       </div>
     <?php else: ?>
       <div class="list-group list-group-flush">
@@ -369,7 +398,7 @@ include __DIR__ . '/_nav.php';
               <div class="flex-grow-1">
                 <div class="d-flex flex-wrap align-items-center gap-2 small text-muted mb-1">
                   <strong class="text-body">Q<?= $idx + 1 ?></strong>
-                  <span><?= (int) $q['marks'] ?> mark<?= (int) $q['marks'] > 1 ? 's' : '' ?></span>
+                  <span><?= e(format_score($q['marks'])) ?> mark<?= (float) $q['marks'] != 1.0 ? 's' : '' ?></span>
                   <?php if (!empty($q['difficulty'])): ?><span class="dypp-tag dypp-tag-neutral"><?= e(ucfirst($q['difficulty'])) ?></span><?php endif; ?>
                   <?php if (!empty($q['unit'])): ?><span>&middot; <?= e($q['unit']) ?></span><?php endif; ?>
                   <?php if (!empty($q['topic'])): ?><span>&middot; <?= e($q['topic']) ?></span><?php endif; ?>
@@ -384,16 +413,18 @@ include __DIR__ . '/_nav.php';
                   <?php endforeach; ?>
                 </div>
               </div>
-              <div class="text-nowrap d-flex gap-1">
-                <a class="btn btn-sm btn-outline-primary" href="<?= e(base_url('admin/questions.php?quiz=' . $quizId . '&action=edit&id=' . (int) $q['id'])) ?>" title="Edit"><i class="bi bi-pencil"></i></a>
-                <form method="post" action="<?= e(base_url('admin/questions.php')) ?>" class="d-inline" data-confirm-submit="Remove this question? Questions used in attempts will be deactivated instead.">
-                  <?= csrf_field() ?>
-                  <input type="hidden" name="quiz_id" value="<?= $quizId ?>">
-                  <input type="hidden" name="action" value="delete">
-                  <input type="hidden" name="id" value="<?= (int) $q['id'] ?>">
-                  <button type="submit" class="btn btn-sm btn-outline-danger" title="Remove"><i class="bi bi-trash"></i></button>
-                </form>
-              </div>
+              <?php if (!$quizImmutable): ?>
+                <div class="text-nowrap d-flex gap-1">
+                  <a class="btn btn-sm btn-outline-primary" href="<?= e(base_url('admin/questions.php?quiz=' . $quizId . '&action=edit&id=' . (int) $q['id'])) ?>" title="Edit"><i class="bi bi-pencil"></i></a>
+                  <form method="post" action="<?= e(base_url('admin/questions.php')) ?>" class="d-inline" data-confirm-submit="Remove this question? Questions used in attempts will be deactivated instead.">
+                    <?= csrf_field() ?>
+                    <input type="hidden" name="quiz_id" value="<?= $quizId ?>">
+                    <input type="hidden" name="action" value="delete">
+                    <input type="hidden" name="id" value="<?= (int) $q['id'] ?>">
+                    <button type="submit" class="btn btn-sm btn-outline-danger" title="Remove"><i class="bi bi-trash"></i></button>
+                  </form>
+                </div>
+              <?php endif; ?>
             </div>
           </div>
         <?php endforeach; ?>

@@ -90,55 +90,88 @@ if ($durationMin <= 0) {
     redirect('exams.php');
 }
 
-// Create new attempt with independent persisted shuffle & server-authoritative deadline
+$displayMarksPerQ = (isset($quiz['marks_per_question']) && (float) $quiz['marks_per_question'] > 0)
+    ? round((float) $quiz['marks_per_question'], 2)
+    : null;
+
+// Create new attempt with independent persisted shuffle, server-authoritative deadline,
+// and user-row locking to prevent duplicate in_progress attempts on double-click (BUG-EXAM-02).
 if (!$attempt) {
-    $access = check_student_exam_access($pdo, (int) $me['id'], $quiz);
-    $elig   = check_student_attempt_eligibility($pdo, (int) $me['id'], $quiz);
-
-    $shuffle = build_attempt_shuffle($allQIds, $optIdsByQ);
-    $qOrderJson = json_encode($shuffle['questions']);
-    $oOrderJson = json_encode($shuffle['options']);
-    $totalMarks = array_sum(array_map(fn($q) => (int) $q['marks'], $rawQuestions));
-
-    $numStmt = $pdo->prepare('SELECT COALESCE(MAX(attempt_number), 0) + 1 FROM attempts WHERE user_id = ? AND quiz_id = ?');
-    $numStmt->execute([$me['id'], $quizId]);
-    $attemptNumber = (int) $numStmt->fetchColumn();
-
-    $sessionToken = bin2hex(random_bytes(24));
-    $batchId = $access['batch']['id'] ?? null;
-    $retakeReqId = $elig['retake_request_id'];
-
     $pdo->beginTransaction();
     try {
-        $ins = $pdo->prepare("
-            INSERT INTO attempts
-                (user_id, quiz_id, batch_id, score, total_marks, correct_count, wrong_count, unanswered_count,
-                 time_taken_sec, status, attempt_number, retake_request_id, exam_session_token,
-                 question_order_json, option_order_json, started_at, deadline_at, submitted_at)
-            VALUES (?, ?, ?, 0, ?, 0, 0, ?, 0, 'in_progress', ?, ?, ?, ?, ?, NOW(), DATE_ADD(NOW(), INTERVAL ? MINUTE), NOW())
-        ");
-        $ins->execute([
-            $me['id'], $quizId, $batchId, $totalMarks, count($allQIds),
-            $attemptNumber, $retakeReqId, $sessionToken, $qOrderJson, $oOrderJson, $durationMin,
-        ]);
-        $attemptId = (int) $pdo->lastInsertId();
+        // Serialize concurrent start attempts for this student
+        $lockUser = $pdo->prepare('SELECT id FROM users WHERE id = ? FOR UPDATE');
+        $lockUser->execute([(int) $me['id']]);
 
-        if ($retakeReqId) {
-            $pdo->prepare("UPDATE retake_requests SET status = 'used', new_attempt_id = ? WHERE id = ? AND user_id = ?")
-                ->execute([$attemptId, $retakeReqId, $me['id']]);
+        $dupIp = $pdo->prepare("SELECT * FROM attempts WHERE user_id = ? AND quiz_id = ? AND status = 'in_progress' ORDER BY id DESC LIMIT 1 FOR UPDATE");
+        $dupIp->execute([$me['id'], $quizId]);
+        $existingIp = $dupIp->fetch() ?: null;
+
+        if ($existingIp) {
+            $pdo->commit();
+            $attempt = $existingIp;
+            $attemptId = (int) $attempt['id'];
+        } else {
+            $access = check_student_exam_access($pdo, (int) $me['id'], $quiz);
+            $elig   = check_student_attempt_eligibility($pdo, (int) $me['id'], $quiz);
+            if (!$access['allowed']) {
+                $pdo->rollBack();
+                flash('error', $access['reason']);
+                redirect('exams.php');
+            }
+            if (!$elig['allowed']) {
+                $pdo->rollBack();
+                flash('error', $elig['reason']);
+                redirect('exams.php');
+            }
+
+            $shuffle = build_attempt_shuffle($allQIds, $optIdsByQ);
+            $qOrderJson = json_encode($shuffle['questions']);
+            $oOrderJson = json_encode($shuffle['options']);
+            $totalMarks = $displayMarksPerQ !== null
+                ? round(count($rawQuestions) * $displayMarksPerQ, 2)
+                : round(array_sum(array_map(fn($q) => (float) $q['marks'], $rawQuestions)), 2);
+
+            $numStmt = $pdo->prepare('SELECT COALESCE(MAX(attempt_number), 0) + 1 FROM attempts WHERE user_id = ? AND quiz_id = ?');
+            $numStmt->execute([$me['id'], $quizId]);
+            $attemptNumber = (int) $numStmt->fetchColumn();
+
+            $sessionToken = bin2hex(random_bytes(24));
+            $batchId = $access['batch']['id'] ?? null;
+            $retakeReqId = $elig['retake_request_id'];
+
+            $ins = $pdo->prepare("
+                INSERT INTO attempts
+                    (user_id, quiz_id, batch_id, score, total_marks, correct_count, wrong_count, unanswered_count,
+                     time_taken_sec, status, attempt_number, retake_request_id, exam_session_token,
+                     question_order_json, option_order_json, started_at, deadline_at, submitted_at)
+                VALUES (?, ?, ?, 0, ?, 0, 0, ?, 0, 'in_progress', ?, ?, ?, ?, ?, NOW(), DATE_ADD(NOW(), INTERVAL ? MINUTE), NOW())
+            ");
+            $ins->execute([
+                $me['id'], $quizId, $batchId, $totalMarks, count($allQIds),
+                $attemptNumber, $retakeReqId, $sessionToken, $qOrderJson, $oOrderJson, $durationMin,
+            ]);
+            $attemptId = (int) $pdo->lastInsertId();
+
+            if ($retakeReqId) {
+                $pdo->prepare("UPDATE retake_requests SET status = 'used', new_attempt_id = ? WHERE id = ? AND user_id = ?")
+                    ->execute([$attemptId, $retakeReqId, $me['id']]);
+            }
+            $pdo->commit();
+
+            $reStmt = $pdo->prepare('SELECT * FROM attempts WHERE id = ? LIMIT 1');
+            $reStmt->execute([$attemptId]);
+            $attempt = $reStmt->fetch();
+            audit_log($me, 'exam_started', 'attempt', $attemptId, null, ['quiz_id' => $quizId, 'batch_id' => $batchId, 'attempt_number' => $attemptNumber]);
         }
-        $pdo->commit();
     } catch (Throwable $e) {
-        $pdo->rollBack();
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
         error_log('take-exam start: ' . $e->getMessage());
         flash('error', 'Could not initialize your examination attempt. Please try again.');
         redirect('exams.php');
     }
-
-    $reStmt = $pdo->prepare('SELECT * FROM attempts WHERE id = ? LIMIT 1');
-    $reStmt->execute([$attemptId]);
-    $attempt = $reStmt->fetch();
-    audit_log($me, 'exam_started', 'attempt', $attemptId, null, ['quiz_id' => $quizId, 'batch_id' => $batchId, 'attempt_number' => $attemptNumber]);
 }
 
 $attemptId = (int) $attempt['id'];
@@ -260,7 +293,8 @@ include __DIR__ . '/includes/header.php';
           <div class="card question-card exam-q-panel <?= $idx === 0 ? 'active' : '' ?> <?= $picked > 0 ? 'answered' : '' ?> p-4" id="q-<?= $qid ?>" data-q-index="<?= $idx ?>">
             <div class="d-flex justify-content-between align-items-center mb-3">
               <span class="small fw-semibold text-muted tabular-nums">Question <?= $idx + 1 ?> of <?= $totalQ ?></span>
-              <span class="dypp-tag dypp-tag-neutral"><?= (int) $q['marks'] ?> mark<?= (int) $q['marks'] > 1 ? 's' : '' ?></span>
+              <?php $cardMarks = $displayMarksPerQ !== null ? $displayMarksPerQ : (float) $q['marks']; ?>
+              <span class="dypp-tag dypp-tag-neutral"><?= e(format_score($cardMarks)) ?> mark<?= $cardMarks != 1.0 ? 's' : '' ?></span>
             </div>
             <h5 class="fw-semibold mb-4" style="line-height:1.5"><?= e($q['text']) ?></h5>
             <?php foreach ($q['options'] as $oi => $o):
