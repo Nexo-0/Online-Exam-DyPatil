@@ -60,7 +60,7 @@ include __DIR__ . '/_nav.php';
           <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
             <div>
               <strong><?= e($r['student_name']) ?></strong> (Roll: <?= e($r['roll_no'] ?: '—') ?>) &middot; <?= e($r['quiz_title']) ?>
-              <div class="small text-muted">Attempt #<?= (int) $r['attempt_number'] ?> (ID #<?= (int) $r['attempt_id'] ?>) — Score: <?= (int) $r['score'] ?>/<?= (int) $r['total_marks'] ?></div>
+              <div class="small text-muted">Attempt #<?= (int) $r['attempt_number'] ?> (ID #<?= (int) $r['attempt_id'] ?>) — Score: <?= e(format_score($r['score'])) ?>/<?= e(format_score($r['total_marks'])) ?></div>
             </div>
             <span class="badge bg-<?= $r['status'] === 'pending' ? 'warning text-dark' : ($r['status'] === 'approved' || $r['status'] === 'used' ? 'success' : 'secondary') ?>"><?= e(ucfirst($r['status'])) ?></span>
           </div>

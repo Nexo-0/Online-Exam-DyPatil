@@ -136,7 +136,7 @@ if ($type === 'csv') {
     fputcsv($out, ['Student', csv_safe($a['uname']), 'Roll Number', csv_safe($a['roll_no'] ?? '')]);
     fputcsv($out, ['Examination', csv_safe($a['qtitle'])]);
     $pct = $a['total_marks'] > 0 ? round($a['score'] * 100 / $a['total_marks'], 1) : 0;
-    fputcsv($out, ['Score', $a['score'] . '/' . $a['total_marks'], 'Percent', $pct . '%']);
+    fputcsv($out, ['Score', format_score($a['score']) . '/' . format_score($a['total_marks']), 'Percent', $pct . '%']);
     fputcsv($out, []);
     $hdr = ['#', 'Question', 'Evaluated Answer', 'Correct Answer', 'Result'];
     if ($showCorr) $hdr[] = 'Admin Corrected';
@@ -229,7 +229,7 @@ if ($type === 'pdf') {
       </div>
       <div class="grid">
         <div class="box"><div class="lbl">Student</div><div class="val" style="font-size:14px"><?= e($a['uname']) ?></div><div class="sub"><?= e($a['roll_no'] ?: '—') ?></div></div>
-        <div class="box"><div class="lbl">Score</div><div class="val"><?= (int) $a['score'] ?> / <?= (int) $a['total_marks'] ?></div></div>
+        <div class="box"><div class="lbl">Score</div><div class="val"><?= e(format_score($a['score'])) ?> / <?= e(format_score($a['total_marks'])) ?></div></div>
         <div class="box"><div class="lbl">Percentage</div><div class="val"><?= $pct ?>%</div></div>
         <div class="box"><div class="lbl">Result (Pass <?= (int) $a['passing_percent'] ?>%)</div><div class="val"><span class="badge <?= $passed ? 'ok' : 'bad' ?>"><?= $passed ? 'PASS' : 'FAIL' ?></span></div></div>
       </div>

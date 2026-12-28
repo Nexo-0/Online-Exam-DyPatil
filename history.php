@@ -109,7 +109,7 @@ include __DIR__ . '/includes/header.php';
                   <?php endif; ?>
                 </td>
                 <td><span class="dypp-tag"><?= e($r['quiz_tag'] ?: 'General') ?></span></td>
-                <td class="text-center tabular-nums"><?= (int) $r['score'] ?>/<?= (int) $r['total_marks'] ?></td>
+                <td class="text-center tabular-nums"><?= e(format_score($r['score'])) ?>/<?= e(format_score($r['total_marks'])) ?></td>
                 <td class="text-center"><span class="badge bg-<?= $passed ? 'success' : 'danger' ?> tabular-nums"><?= $pct ?>%</span></td>
                 <td class="text-center small text-muted tabular-nums"><?= e(format_duration_seconds((int) $r['time_taken_sec'])) ?></td>
                 <td class="text-end">

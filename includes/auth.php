@@ -163,12 +163,25 @@ function require_teacher(string $redirect = 'admin/login.php'): array
     $u = require_login($redirect);
     if (!is_teacher_role($u['role'])) {
         if (is_super_admin_role($u['role'])) {
-            // Allow read-only view only where explicitly permitted; otherwise keep separate.
+            // Defense-in-depth: require MFA verification & optional email pin before allowing Super Admin through.
+            if (SUPERADMIN_EMAIL !== '' && strcasecmp((string) ($u['email'] ?? ''), SUPERADMIN_EMAIL) !== 0) {
+                http_response_code(403);
+                audit_log($u, 'superadmin_email_pin_mismatch', 'security', (int) $u['id']);
+                die('Access denied.');
+            }
+            if (!empty($u['mfa_enabled']) && empty($_SESSION['super_admin_mfa_ok'])) {
+                redirect('superadmin/login.php');
+            }
             return $u;
         }
         http_response_code(403);
-        flash('error', 'Access restricted to authorized faculty administrators.');
-        redirect($redirect);
+        audit_log($u, 'unauthorized_teacher_access', 'security', (int) ($u['id'] ?? 0), null, ['uri' => $_SERVER['REQUEST_URI'] ?? '']);
+        if (str_contains($_SERVER['HTTP_ACCEPT'] ?? '', 'application/json')) {
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['ok' => false, 'error' => 'Access denied.']);
+            exit;
+        }
+        die('<!doctype html><html><head><meta charset="utf-8"><title>403 Forbidden</title></head><body style="font-family:system-ui,sans-serif;text-align:center;padding:6rem 1rem;background:#F7F7F8;color:#171717"><h1>403 — Access Denied</h1><p>Access is restricted to authorized faculty administrators.</p><a href="' . htmlspecialchars(base_url('index.php'), ENT_QUOTES, 'UTF-8') . '" style="color:#8B1020">Return to portal</a></body></html>');
     }
     return $u;
 }
@@ -247,10 +260,26 @@ function logout_user(): void
 }
 
 // ---------- URL & Output Helpers ----------
+function validate_http_host(string $rawHost): string
+{
+    $host = trim($rawHost);
+    if ($host === '' || !preg_match('/^[a-zA-Z0-9.\-]+(?::\d{1,5})?$/', $host)) {
+        return 'localhost';
+    }
+    if (defined('APP_ALLOWED_HOSTS') && APP_ALLOWED_HOSTS !== '') {
+        $allowed = array_filter(array_map(static fn(string $h): string => strtolower(trim($h)), explode(',', APP_ALLOWED_HOSTS)));
+        $hostOnly = strtolower((string) preg_replace('/:\d+$/', '', $host));
+        if (!in_array(strtolower($host), $allowed, true) && !in_array($hostOnly, $allowed, true)) {
+            return 'localhost';
+        }
+    }
+    return $host;
+}
+
 function base_url(string $path = ''): string
 {
     $scheme = is_https_request() ? 'https' : 'http';
-    $host   = $_SERVER['HTTP_HOST'] ?? 'localhost';
+    $host   = validate_http_host((string) ($_SERVER['HTTP_HOST'] ?? 'localhost'));
     $script = $_SERVER['SCRIPT_NAME'] ?? '';
     $base   = rtrim(str_replace('\\', '/', dirname($script)), '/');
 

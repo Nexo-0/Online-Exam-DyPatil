@@ -50,6 +50,7 @@ if (!defined('APP_TIMEZONE'))     define('APP_TIMEZONE', 'Asia/Kolkata');
 if (!defined('APP_DEBUG'))        define('APP_DEBUG', filter_var(getenv('OES_APP_DEBUG') ?: 'false', FILTER_VALIDATE_BOOLEAN));
 if (!defined('APP_FORCE_HTTPS'))  define('APP_FORCE_HTTPS', filter_var(getenv('OES_FORCE_HTTPS') ?: 'false', FILTER_VALIDATE_BOOLEAN));
 if (!defined('APP_TRUST_PROXY'))  define('APP_TRUST_PROXY', filter_var(getenv('OES_TRUST_PROXY') ?: 'false', FILTER_VALIDATE_BOOLEAN));
+if (!defined('APP_ALLOWED_HOSTS')) define('APP_ALLOWED_HOSTS', trim((string) (getenv('OES_ALLOWED_HOSTS') ?: ''))); // Comma-separated host allow-list for base_url()
 if (!defined('REG_MAX_ATTEMPTS')) define('REG_MAX_ATTEMPTS', 10); // per IP per hour (30-PC shared lab friendly)
 if (!defined('REG_WINDOW_MIN'))   define('REG_WINDOW_MIN', 60);
 

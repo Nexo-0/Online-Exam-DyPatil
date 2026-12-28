@@ -167,6 +167,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($_POST['action'] ?? '', ['
             $shuffled = crypto_shuffle($candidates);
             $picked = array_map(fn($r) => (int) $r['id'], array_slice($shuffled, 0, $targetCount));
             $_SESSION['_mb_draft_selection'][$selectedQuizId] = $picked;
+            $_SESSION['_mb_clear_storage'][$selectedQuizId] = true;
             flash('success', "Randomly selected {$targetCount} eligible questions (CSPRNG). Review and click Save & Lock Snapshot.");
         } else {
             $unitWeights = [];
@@ -180,6 +181,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($_POST['action'] ?? '', ['
                 flash('error', 'Insufficient eligible questions for balanced allocation (' . count($res['ids']) . " available, {$targetCount} required).");
             } else {
                 $_SESSION['_mb_draft_selection'][$selectedQuizId] = $res['ids'];
+                $_SESSION['_mb_clear_storage'][$selectedQuizId] = true;
                 $diffStr = "Easy: {$res['diff_counts']['easy']}, Medium: {$res['diff_counts']['medium']}, Hard: {$res['diff_counts']['hard']}";
                 flash('success', "Hamilton balanced selection generated {$targetCount} eligible questions ({$diffStr}). Review and click Save & Lock Snapshot.");
             }
@@ -191,6 +193,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($_POST['action'] ?? '', ['
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'clear_draft_selection') {
     verify_csrf();
     unset($_SESSION['_mb_draft_selection'][$selectedQuizId]);
+    $_SESSION['_mb_clear_storage'][$selectedQuizId] = true;
+    flash('success', 'Draft question selection cleared.');
     redirect('admin/master-bank.php?quiz=' . $selectedQuizId);
 }
 
@@ -249,7 +253,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'commi
                 }
 
                 $pdo->prepare('DELETE FROM questions WHERE quiz_id = ?')->execute([$selectedQuizId]);
-                $marksPerQ = max(1, (int) round((float) ($targetQuiz['marks_per_question'] ?? 1)));
+                $marksPerQ = round(max(0.25, (float) ($targetQuiz['marks_per_question'] ?? 1)), 2);
 
                 $insQ = $pdo->prepare('
                     INSERT INTO questions (quiz_id, master_question_id, text, explanation, subject, unit, topic, difficulty, marks, is_active, position, content_hash, updated_by)
@@ -306,6 +310,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'commi
 
                 $pdo->commit();
                 unset($_SESSION['_mb_draft_selection'][$selectedQuizId]);
+                $_SESSION['_mb_clear_storage'][$selectedQuizId] = true;
                 audit_log($admin, 'exam_snapshot_locked', 'quiz', $selectedQuizId, null, [
                     'subject_id' => $examSubjectId,
                     'selected_count' => $targetCount,
@@ -381,6 +386,8 @@ if ($examSubjectId > 0) {
 }
 
 $eligibleCount = count($allMaster);
+$clearClientStorage = !empty($_SESSION['_mb_clear_storage'][$selectedQuizId]);
+unset($_SESSION['_mb_clear_storage'][$selectedQuizId]);
 $pageTitle = 'Question Bank & Snapshot Selection';
 include __DIR__ . '/../includes/header.php';
 $adminActive = 'master_bank';
@@ -598,7 +605,7 @@ include __DIR__ . '/_nav.php';
             <select name="new_subject_id" class="form-select" required>
               <option value="">— Select canonical subject —</option>
               <?php foreach ($subjects as $sub): ?>
-                <option value="<?= (int) $sub['id'] ?>"><?= e($sub['course_code']) ?> — <?= e($sub['name']) ?></option>
+                <option value="<?= (int) $sub['id'] ?>" <?= $examSubjectId === (int) $sub['id'] ? 'selected' : '' ?>><?= e($sub['course_code']) ?> — <?= e($sub['name']) ?></option>
               <?php endforeach; ?>
             </select>
           </div>
@@ -633,14 +640,45 @@ include __DIR__ . '/_nav.php';
 </div>
 
 <script>
-(() => {
+window.addEventListener('DOMContentLoaded', () => {
   const TARGET = <?= $targetCount ?>;
+  const QUIZ_ID = <?= $selectedQuizId ?>;
   const isLocked = <?= $isLocked ? 'true' : 'false' ?>;
+  const hasServerSelection = <?= !empty($_SESSION['_mb_draft_selection'][$selectedQuizId]) ? 'true' : 'false' ?>;
+  const clearStorageNow = <?= $clearClientStorage ? 'true' : 'false' ?>;
+  const storageKey = `dypp_mb_sel_${QUIZ_ID}`;
+
   const rows = Array.from(document.querySelectorAll('#mbTable tbody tr[data-unit]'));
   const chks = Array.from(document.querySelectorAll('.mq-chk'));
   const countEl = document.getElementById('mbCount');
   const submitBtn = document.getElementById('mbSubmitBtn');
   if (!countEl) return;
+
+  const saveManualSelection = () => {
+    if (isLocked) return;
+    try {
+      const picked = chks.filter(c => c.checked).map(c => c.value);
+      sessionStorage.setItem(storageKey, JSON.stringify(picked));
+    } catch (_) {}
+  };
+
+  if (clearStorageNow || isLocked) {
+    try { sessionStorage.removeItem(storageKey); } catch (_) {}
+  } else if (!hasServerSelection) {
+    try {
+      const raw = sessionStorage.getItem(storageKey);
+      if (raw) {
+        const saved = new Set(JSON.parse(raw).map(String));
+        if (saved.size > 0) {
+          chks.forEach(c => {
+            c.checked = saved.has(String(c.value));
+            c.closest('tr')?.classList.toggle('table-success', c.checked);
+            c.closest('tr')?.classList.toggle('bg-opacity-25', c.checked);
+          });
+        }
+      }
+    } catch (_) {}
+  }
 
   const updateCount = () => {
     const n = chks.filter(c => c.checked).length;
@@ -649,11 +687,11 @@ include __DIR__ . '/_nav.php';
     if (submitBtn) submitBtn.disabled = (n !== TARGET);
   };
   const applyFilter = () => {
-    const q = document.getElementById('mbSearch').value.trim().toLowerCase();
-    const u = document.getElementById('mbUnit').value;
-    const t = document.getElementById('mbTopic').value;
-    const d = document.getElementById('mbDiff').value;
-    const st = document.getElementById('mbState').value;
+    const q = (document.getElementById('mbSearch')?.value || '').trim().toLowerCase();
+    const u = document.getElementById('mbUnit')?.value || '';
+    const t = document.getElementById('mbTopic')?.value || '';
+    const d = document.getElementById('mbDiff')?.value || '';
+    const st = document.getElementById('mbState')?.value || '';
     rows.forEach(r => {
       const chk = r.querySelector('.mq-chk');
       let ok = (!q || r.dataset.text.includes(q)) && (!u || r.dataset.unit === u) && (!t || r.dataset.topic === t) && (!d || r.dataset.diff === d);
@@ -667,11 +705,19 @@ include __DIR__ . '/_nav.php';
     const el = document.getElementById(id);
     if (el) { el.addEventListener('input', applyFilter); el.addEventListener('change', applyFilter); }
   });
-  chks.forEach(c => c.addEventListener('change', updateCount));
+  chks.forEach(c => c.addEventListener('change', () => {
+    c.closest('tr')?.classList.toggle('table-success', c.checked);
+    c.closest('tr')?.classList.toggle('bg-opacity-25', c.checked);
+    saveManualSelection();
+    updateCount();
+  }));
 
+  // Update count FIRST so preview modal init can never block selection counter/lock button.
+  updateCount();
+
+  // Lazy Bootstrap Modal initialization (safe with deferred bootstrap.bundle.min.js)
   const pmEl = document.getElementById('mqPreviewModal');
   if (pmEl) {
-    const pm = new window.bootstrap.Modal(pmEl);
     document.querySelectorAll('.preview-btn').forEach(btn => {
       btn.addEventListener('click', () => {
         document.getElementById('prevMeta').textContent = btn.dataset.meta;
@@ -685,11 +731,12 @@ include __DIR__ . '/_nav.php';
           li.textContent = `${L}. ${txt}` + (isAns ? '  ✓ Correct Key' : '');
           ul.appendChild(li);
         });
-        pm.show();
+        if (window.bootstrap && window.bootstrap.Modal) {
+          window.bootstrap.Modal.getOrCreateInstance(pmEl).show();
+        }
       });
     });
   }
-  updateCount();
-})();
+});
 </script>
 <?php include __DIR__ . '/../includes/footer.php'; ?>

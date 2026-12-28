@@ -444,19 +444,20 @@ include __DIR__ . '/_nav.php';
 </div>
 
 <script>
-(() => {
+window.addEventListener('DOMContentLoaded', () => {
   const modalEl = document.getElementById('editStudentModal');
   if (!modalEl) return;
-  const modal = new window.bootstrap.Modal(modalEl);
   document.querySelectorAll('.edit-student-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       document.getElementById('esId').value = btn.dataset.id;
       document.getElementById('esName').value = btn.dataset.name;
       document.getElementById('esRoll').value = btn.dataset.roll;
       document.getElementById('esDept').value = btn.dataset.dept;
-      modal.show();
+      if (window.bootstrap && window.bootstrap.Modal) {
+        window.bootstrap.Modal.getOrCreateInstance(modalEl).show();
+      }
     });
   });
-})();
+});
 </script>
 <?php include __DIR__ . '/../includes/footer.php'; ?>

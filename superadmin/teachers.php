@@ -273,19 +273,20 @@ include __DIR__ . '/_nav.php';
 </div>
 
 <script>
-(() => {
+window.addEventListener('DOMContentLoaded', () => {
   const modalEl = document.getElementById('editTeacherModal');
   if (!modalEl) return;
-  const modal = new window.bootstrap.Modal(modalEl);
   document.querySelectorAll('.edit-teacher-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       document.getElementById('etId').value = btn.dataset.id;
       document.getElementById('etName').value = btn.dataset.name;
       document.getElementById('etEmail').value = btn.dataset.email;
       document.getElementById('etDept').value = btn.dataset.dept;
-      modal.show();
+      if (window.bootstrap && window.bootstrap.Modal) {
+        window.bootstrap.Modal.getOrCreateInstance(modalEl).show();
+      }
     });
   });
-})();
+});
 </script>
 <?php include __DIR__ . '/../includes/footer.php'; ?>

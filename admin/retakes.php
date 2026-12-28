@@ -66,7 +66,7 @@ include __DIR__ . '/_nav.php';
                 <span class="text-muted fw-normal small">(Roll: <?= e($r['roll_no'] ?: '—') ?>)</span>
               </h6>
               <div class="small text-muted">
-                <?= e($r['quiz_title']) ?> &middot; Previous Attempt #<?= (int) $r['attempt_id'] ?> (Score: <?= (int) $r['score'] ?>/<?= (int) $r['total_marks'] ?>)
+                <?= e($r['quiz_title']) ?> &middot; Previous Attempt #<?= (int) $r['attempt_id'] ?> (Score: <?= e(format_score($r['score'])) ?>/<?= e(format_score($r['total_marks'])) ?>)
                 &middot; Requested <?= e(date('d M Y, H:i', strtotime($r['created_at']))) ?>
               </div>
             </div>

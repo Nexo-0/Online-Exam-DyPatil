@@ -290,6 +290,16 @@ function sql_verify_migration_outcome(PDO $pdo, string $filename): void
         '010_passing_marks_and_subject_fix.sql' => [
             fn() => $colExists('quizzes', 'passing_marks'),
         ],
+        '011_decimal_question_marks.sql' => [
+            static function () use ($pdo): bool {
+                $st = $pdo->prepare("SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'marks'");
+                $st->execute(['questions']);
+                $t1 = strtolower((string) $st->fetchColumn());
+                $st->execute(['master_questions']);
+                $t2 = strtolower((string) $st->fetchColumn());
+                return $t1 === 'decimal' && $t2 === 'decimal';
+            },
+        ],
     ];
 
     foreach ($checks[$filename] ?? [] as $idx => $fn) {
