@@ -35,9 +35,11 @@
   };
 
   // ---------- Distraction-Free Lab Examination Engine (No CDN Dependency) ----------
-  const timerEl = document.getElementById('examTimer');
-  const form = document.getElementById('examForm');
-  if (timerEl && form) {
+  const initExamEngine = () => {
+    const timerEl = document.getElementById('examTimer');
+    const form = document.getElementById('examForm');
+    if (!timerEl || !form || form.dataset.ready === '1') return;
+    {
     const display = timerEl.querySelector('[data-display]');
     const quizId = parseInt(form.dataset.quizId || '0', 10);
     const attemptId = parseInt(form.dataset.attemptId || '0', 10);
@@ -368,26 +370,11 @@
       sendEvent('network_online', 'Network connection restored');
       flushSaves();
     });
-    const fsPromptBar = document.getElementById('fsPromptBar');
-    const requireFs = form.dataset.requireFullscreen === '1';
-    const syncFsPrompt = () => {
-      if (!fsPromptBar || !requireFs) return;
-      if (document.fullscreenElement) {
-        fsPromptBar.classList.add('d-none');
-      } else {
-        fsPromptBar.classList.remove('d-none');
-      }
-    };
-    syncFsPrompt();
     document.addEventListener('fullscreenchange', () => {
-      syncFsPrompt();
       if (!document.fullscreenElement && !isSubmitting && !isFinalized) {
         sendEvent('fullscreen_exit', 'Exited fullscreen');
       }
     });
-    const reqFs = () => document.documentElement.requestFullscreen?.().then(syncFsPrompt).catch(() => {});
-    document.getElementById('enterFullscreenBtn')?.addEventListener('click', reqFs);
-    document.getElementById('fsPromptEnterBtn')?.addEventListener('click', reqFs);
 
     // Detect browser reload during an active attempt
     try {
@@ -415,7 +402,10 @@
 
     // Mark exam listeners initialized immediately (before any external CDN completes)
     form.dataset.ready = '1';
-  }
+    }
+  };
+  window.initExamEngine = initExamEngine;
+  initExamEngine();
 
   // ---------- Confirm Destructive Actions ----------
   document.querySelectorAll('[data-confirm]').forEach((el) => {

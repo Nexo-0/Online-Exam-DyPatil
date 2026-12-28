@@ -38,6 +38,7 @@ $migrationFiles = [
     __DIR__ . '/database/migrations/009_interruption_idempotency.sql',
     __DIR__ . '/database/migrations/010_passing_marks_and_subject_fix.sql',
     __DIR__ . '/database/migrations/011_decimal_question_marks.sql',
+    __DIR__ . '/database/migrations/012_remove_unreferenced_seeded_subject.sql',
 ];
 
 function installer_write_lock(int $migrationCount): void
@@ -386,7 +387,7 @@ include __DIR__ . '/includes/header.php';
             <h5 class="fw-bold mb-2"><i class="bi bi-check-circle-fill me-1"></i> Installation Complete &amp; Locked</h5>
             <ul class="small mb-2 ps-3">
               <li>Fresh schema and all <?= $expectedMigrations ?> migrations applied (zero sample quizzes created).</li>
-              <li>Subject <code>316313</code> and its 5 official syllabus units seeded.</li>
+              <li>Clean academic slate: zero predefined subjects, syllabus units, questions, or examinations.</li>
               <li>Initial Super Admin account created and installer locked (<code>config/.installed.lock</code>).</li>
             </ul>
             <p class="small mb-0"><strong>Required action on EC2:</strong> Delete <code>install.php</code> from the public web root immediately, then sign in at <code>/superadmin/login.php</code>.</p>

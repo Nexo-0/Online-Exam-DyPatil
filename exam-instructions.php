@@ -92,7 +92,7 @@ include __DIR__ . '/includes/header.php';
         <h6 class="fw-bold mb-2">Important Examination Rules</h6>
         <ul class="small text-muted vstack gap-2 mb-4">
           <li>Every candidate receives the exact same fixed question set with an independently shuffled question and option order.</li>
-          <li>Your independent server-controlled timer starts when you click <strong>Start Examination</strong> and continues even if you refresh, change tabs, or briefly disconnect.</li>
+          <li>Your independent server-controlled timer starts when you click <strong>Start Exam in Fullscreen</strong> and enter fullscreen mode. It continues even if you refresh, change tabs, or briefly disconnect.</li>
           <li>Answers are saved automatically to the server as you select options.</li>
           <li>Browser interruptions (tab changes, focus loss, fullscreen exits, session closures) are recorded with timestamps.
             <?php if ($policy === 'auto_submit' && $maxSwitches > 0): ?>
@@ -119,36 +119,111 @@ include __DIR__ . '/includes/header.php';
                 I have read and agree to follow the examination rules and supervision policy.
               </label>
             </div>
-            <div id="fsStartNotice" class="alert alert-warning small py-2 d-none" role="alert"></div>
+            <div id="fsStartNotice" class="alert alert-danger small py-2 d-none" role="alert"></div>
             <div class="d-flex justify-content-between align-items-center gap-2">
               <a href="<?= e(base_url('exams.php')) ?>" class="btn btn-outline-secondary">Cancel</a>
-              <button type="submit" id="beginExamBtn" class="btn btn-primary btn-lg px-4"><i class="bi bi-play-fill me-1"></i> Begin Examination</button>
+              <button type="submit" id="beginExamBtn" class="btn btn-primary btn-lg px-4"><i class="bi bi-arrows-fullscreen me-1"></i> Start Exam in Fullscreen</button>
             </div>
           </form>
           <script>
           (() => {
             const f = document.getElementById('beginExamForm');
             if (!f) return;
-            const reqFs = f.dataset.requireFs === '1';
             const notice = document.getElementById('fsStartNotice');
             const btn = document.getElementById('beginExamBtn');
-            let fsHandled = false;
+            const idleBtnHtml = btn ? btn.innerHTML : '';
+            let starting = false;
+
+            const showError = (msg) => {
+              if (!notice) return;
+              notice.textContent = msg;
+              notice.classList.remove('d-none');
+            };
+
+            const resetButton = () => {
+              starting = false;
+              if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = idleBtnHtml;
+              }
+            };
+
             f.addEventListener('submit', async (e) => {
-              if (!reqFs || fsHandled) return;
               e.preventDefault();
-              fsHandled = true;
-              if (btn) btn.disabled = true;
+              if (starting) return;
+              starting = true;
+              if (notice) {
+                notice.textContent = '';
+                notice.classList.add('d-none');
+              }
+              if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span> Starting…';
+              }
+
+              // 1) Request fullscreen FIRST from the user's click gesture.
+              //    If denied or unsupported, NEVER start the exam, create an attempt, or start the timer.
+              let enteredFsHere = false;
               try {
-                if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
+                if (!document.fullscreenElement) {
+                  if (typeof document.documentElement.requestFullscreen !== 'function') {
+                    throw new Error('Fullscreen API unavailable');
+                  }
                   await document.documentElement.requestFullscreen();
+                  enteredFsHere = true;
                 }
-                f.submit();
               } catch (err) {
-                if (notice) {
-                  notice.textContent = 'Fullscreen permission was not granted by the browser. You will be prompted to enter fullscreen once the exam opens. Click Begin Examination again to proceed.';
-                  notice.classList.remove('d-none');
+                showError('Fullscreen mode is required to start the examination and could not be enabled. Please click "Start Exam in Fullscreen" again and allow fullscreen.');
+                resetButton();
+                return;
+              }
+
+              // 2) Start the attempt over fetch inside the SAME document so fullscreen is NOT lost by navigation.
+              try {
+                const res = await fetch(f.action, {
+                  method: 'POST',
+                  body: new FormData(f),
+                  credentials: 'same-origin',
+                  headers: { 'X-Requested-With': 'fetch' },
+                });
+
+                if (res.redirected && !res.url.includes('take-exam.php')) {
+                  if (enteredFsHere && document.fullscreenElement) {
+                    try { await document.exitFullscreen(); } catch (_) {}
+                  }
+                  window.location.href = res.url;
+                  return;
                 }
-                if (btn) btn.disabled = false;
+
+                if (!res.ok) {
+                  throw new Error('Server returned HTTP ' + res.status);
+                }
+
+                const html = await res.text();
+                const doc = new DOMParser().parseFromString(html, 'text/html');
+                const nextForm = doc.getElementById('examForm');
+                if (!nextForm) {
+                  throw new Error('Examination interface could not be loaded.');
+                }
+
+                document.body.className = doc.body.className;
+                document.body.innerHTML = doc.body.innerHTML;
+                document.documentElement.setAttribute('data-bs-theme', 'light');
+                if (doc.title) document.title = doc.title;
+                if (window.history && typeof window.history.replaceState === 'function') {
+                  window.history.replaceState(null, '', res.url);
+                }
+                window.scrollTo(0, 0);
+
+                if (typeof window.initExamEngine === 'function') {
+                  window.initExamEngine();
+                }
+              } catch (err) {
+                if (enteredFsHere && document.fullscreenElement) {
+                  try { await document.exitFullscreen(); } catch (_) {}
+                }
+                showError('Unable to start the examination right now. No attempt was started — please click "Start Exam in Fullscreen" to retry.');
+                resetButton();
               }
             });
           })();

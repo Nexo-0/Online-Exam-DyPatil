@@ -12,7 +12,8 @@
  *     2) `--confirm-fresh-reset` AND interactive typing of `RESET-FRESH-DB`
  *        (or `--yes-i-verified-backup` for scripted runs).
  * - Preserves database, schema, indexes, foreign keys, `schema_migrations`,
- *   Subject 316313, its 5 official syllabus units, and baseline `system_settings`.
+ *   and baseline `system_settings` (clears all operational AND academic data,
+ *   leaving zero predefined subjects, syllabus units, questions, or exams).
  *
  * Usage:
  *   php cli/reset-fresh-db.php --dry-run
@@ -69,6 +70,8 @@ $tablesToClear = [
     'import_batches',
     'quizzes',
     'master_questions',
+    'subject_units',
+    'subjects',
     'feedback',
     'audit_logs',
     'login_attempts',
@@ -78,8 +81,6 @@ $tablesToClear = [
 
 $tablesToPreserve = [
     'schema_migrations',
-    'subjects',
-    'subject_units',
     'system_settings',
 ];
 
@@ -238,12 +239,6 @@ try {
         $pdo->exec("DELETE FROM `{$t}`");
     }
 
-    // Keep only Subject 316313 after dependent question/quiz rows are cleared.
-    if (in_array('subjects', $actualTables, true)) {
-        $pdo->exec("DELETE FROM `subjects` WHERE `course_code` <> '316313'");
-        $pdo->exec("UPDATE `subjects` SET `is_active` = 1 WHERE `course_code` = '316313'");
-    }
-
     // Reset baseline operational settings cleanly.
     if (in_array('system_settings', $actualTables, true)) {
         $defaults = [
@@ -296,4 +291,4 @@ foreach (array_merge($existingClear, $tablesToPreserve) as $t) {
     $cnt = (int) $pdo->query("SELECT COUNT(*) FROM `{$t}`")->fetchColumn();
     echo sprintf("  %-24s %6d row(s)\n", $t, $cnt);
 }
-echo "\nFresh database reset complete. Preserved schema_migrations, Subject 316313, subject_units, and baseline system_settings.\n";
+echo "\nFresh database reset complete. Preserved schema_migrations and baseline system_settings (empty academic slate: 0 subjects, 0 units, 0 questions, 0 exams).\n";

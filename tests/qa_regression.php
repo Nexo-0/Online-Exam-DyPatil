@@ -37,10 +37,10 @@ putenv('OES_DB_MIGRATION_PASS=');
 putenv('OES_ALLOWED_HOSTS=exam.example.edu,localhost');
 
 try {
-    // 1. Fresh DB bootstrap including Migration 011
+    // 1. Fresh DB bootstrap including Migration 011 & 012 (empty academic slate)
     $proc = proc_open([PHP_BINARY, $root . '/cli/init-fresh-db.php'], [0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']], $pipes, $root, getenv());
     fclose($pipes[0]); $initOut = (string) stream_get_contents($pipes[1]); fclose($pipes[1]); fclose($pipes[2]); $initCode = proc_close($proc);
-    t('MIG_001_011', $initCode === 0 && str_contains($initOut, '011_decimal_question_marks.sql: applied'), "exit={$initCode}");
+    t('MIG_001_012', $initCode === 0 && str_contains($initOut, '011_decimal_question_marks.sql: applied') && str_contains($initOut, '012_remove_unreferenced_seeded_subject.sql: applied'), "exit={$initCode}");
 
     require_once $root . '/includes/auth.php';
     require_once $root . '/includes/functions.php';
@@ -61,9 +61,28 @@ try {
     $qmUp = (string) $pdo->query("SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='{$tmpDb}' AND TABLE_NAME='questions' AND COLUMN_NAME='marks'")->fetchColumn();
     t('MIG_011_ROLLBACK', strtolower($qmDown) === 'tinyint' && strtolower($qmUp) === 'decimal(6,2)', "down={$qmDown}, reup={$qmUp}");
 
-    // 2. BUG-SUB-02: Case-insensitive unit & topic eligibility
-    $subRow = $pdo->query("SELECT id, course_code, name FROM subjects WHERE course_code='316313'")->fetch();
-    $subId = (int) $subRow['id'];
+    // Verify fresh DB contains ZERO predefined subjects or syllabus units (Migration 012)
+    $freshSubCnt = (int) $pdo->query('SELECT COUNT(*) FROM subjects')->fetchColumn();
+    $freshUnitCnt = (int) $pdo->query('SELECT COUNT(*) FROM subject_units')->fetchColumn();
+    t('MIG_012_EMPTY_ACADEMIC', $freshSubCnt === 0 && $freshUnitCnt === 0, "subjects={$freshSubCnt}, units={$freshUnitCnt}");
+
+    // Verify cli/reset-fresh-db.php --dry-run clears subjects/subject_units & preserves schema_migrations/system_settings
+    $rpDry = proc_open([PHP_BINARY, $root . '/cli/reset-fresh-db.php', '--dry-run'], [0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']], $dryPipes, $root, getenv());
+    fclose($dryPipes[0]); $dryOut = (string) stream_get_contents($dryPipes[1]); fclose($dryPipes[1]); fclose($dryPipes[2]);
+    t('RESET_EMPTY_ACADEMIC_DRYRUN', proc_close($rpDry) === 0 && str_contains($dryOut, 'Dry run complete') && str_contains($dryOut, 'subject_units') && str_contains($dryOut, 'subjects'));
+
+    // 2. Seed regression test fixture subject & syllabus units (do NOT rely on predefined 316313)
+    $testCode = 'CS901';
+    $pdo->prepare("INSERT INTO subjects (course_code, name, department, semester, scheme, is_active) VALUES (?, 'Regression Test Subject', 'Computer Engineering', 'Semester 6', 'K Scheme', 1)")
+        ->execute([$testCode]);
+    $subId = (int) $pdo->lastInsertId();
+    $pdo->prepare("INSERT INTO subject_units (subject_id, unit_name, weightage_marks, sort_order, is_active, syllabus_enabled, allowed_topics_json) VALUES (?, 'Unit I - Introduction of AI and ML', 14.00, 1, 1, 1, NULL)")
+        ->execute([$subId]);
+    $pdo->prepare("INSERT INTO subject_units (subject_id, unit_name, weightage_marks, sort_order, is_active, syllabus_enabled, allowed_topics_json) VALUES (?, 'Unit III - Blockchain Technology', 12.00, 2, 1, 1, ?)")
+        ->execute([$subId, json_encode(['3.1 Basics of Blockchain', '3.2 Blockchain Architecture', '3.3 Types of Blockchain'])]);
+    $subRow = $pdo->query("SELECT id, course_code, name FROM subjects WHERE id = {$subId}")->fetch();
+
+    // BUG-SUB-02: Case-insensitive unit & topic eligibility
     $rules = get_subject_syllabus_rules($pdo, $subId);
     t('SUB_UNIT_CASE', is_question_syllabus_eligible($rules, 'unit i - introduction of ai and ml', '1.1 Intro') === true);
     t('SUB_U3_EXCL', is_question_syllabus_eligible($rules, 'Unit III - Blockchain Technology', '3.4 Blockchain Applications') === false);
@@ -89,9 +108,9 @@ try {
     };
     $hdr = ['question','option_a','option_b','option_c','option_d','correct_answer','explanation','subject','unit','topic','difficulty','marks','status'];
     $u1 = 'Unit I - Introduction of AI and ML';
-    $qA = ['What is machine learning in AI?', 'Data-driven models', 'Static rules', 'BIOS', 'Cable', 'A', 'Exp A', '316313', $u1, '1.1 Intro', 'easy', '1.5', 'active'];
-    $qB = ['Which algorithm classifies labeled data?', 'Supervised learning', 'DNS', 'ICMP', 'ARP', 'A', 'Exp B', '316313', $u1, '1.1 Intro', 'medium', '0.5', 'active'];
-    $qC = ['Define reinforcement learning reward?', 'Feedback signal', 'HTML tag', 'CSS rule', 'SQL join', 'A', 'Exp C', '316313', $u1, '1.1 Intro', 'hard', '2', 'active'];
+    $qA = ['What is machine learning in AI?', 'Data-driven models', 'Static rules', 'BIOS', 'Cable', 'A', 'Exp A', $testCode, $u1, '1.1 Intro', 'easy', '1.5', 'active'];
+    $qB = ['Which algorithm classifies labeled data?', 'Supervised learning', 'DNS', 'ICMP', 'ARP', 'A', 'Exp B', $testCode, $u1, '1.1 Intro', 'medium', '0.5', 'active'];
+    $qC = ['Define reinforcement learning reward?', 'Feedback signal', 'HTML tag', 'CSS rule', 'SQL join', 'A', 'Exp C', $testCode, $u1, '1.1 Intro', 'hard', '2', 'active'];
 
     // Wrong subject rejected (BUG-CSV-02)
     $wrong = $qA; $wrong[7] = '316314 Software Testing';
@@ -117,7 +136,7 @@ try {
     // Seed qA & qB active (with fractional marks 1.5 and 0.5)
     $ins = $pdo->prepare('INSERT INTO master_questions (subject_id,course_code,question,option_a,option_b,option_c,option_d,correct_answer,explanation,subject,unit,topic,difficulty,marks,status,content_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
     foreach ([$qA, $qB] as $r) {
-        $ins->execute([$subId,'316313',$r[0],$r[1],$r[2],$r[3],$r[4],$r[5],$r[6],'316313',$r[8],$r[9],$r[10],(float)$r[11],'active',normalize_question_hash($r[0])]);
+        $ins->execute([$subId,$testCode,$r[0],$r[1],$r[2],$r[3],$r[4],$r[5],$r[6],$testCode,$r[8],$r[9],$r[10],(float)$r[11],'active',normalize_question_hash($r[0])]);
     }
     $idA = (int) $pdo->query("SELECT id FROM master_questions WHERE question='" . $qA[0] . "'")->fetchColumn();
     $savedMarkA = (float) $pdo->query("SELECT marks FROM master_questions WHERE id={$idA}")->fetchColumn();
@@ -423,6 +442,19 @@ BASH;
     $tlSrc = (string) file_get_contents($root . '/superadmin/test-lab.php');
     t('FRAC_NO_INT_CASTS', count($badIntCast) === 0, $badIntCast ? implode(',', $badIntCast) : 'all_clean');
     t('FRAC_TEST_LAB_CALC', str_contains($tlSrc, "marks_per_question") && str_contains($tlSrc, "(float) \$r['marks']") && !str_contains($tlSrc, "(int) \$r['marks']"));
+
+    // 9. Single-button fullscreen flow static assertions
+    $eiSrc = (string) file_get_contents($root . '/exam-instructions.php');
+    $jsSrc = (string) file_get_contents($root . '/assets/js/app.js');
+    t('FS_SINGLE_BUTTON_FLOW',
+        str_contains($eiSrc, 'Start Exam in Fullscreen')
+        && !str_contains($eiSrc, 'fsHandled = true')
+        && str_contains($eiSrc, 'fetch(f.action')
+        && str_contains($eiSrc, 'window.initExamEngine')
+        && !str_contains($teSrc, 'fsPromptBar')
+        && !str_contains($teSrc, 'enterFullscreenBtn')
+        && str_contains($jsSrc, 'window.initExamEngine = initExamEngine')
+        && str_contains($jsSrc, "sendEvent('fullscreen_exit'"));
 
     @unlink($fnTmp);
 } finally {

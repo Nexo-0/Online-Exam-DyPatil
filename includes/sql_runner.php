@@ -300,6 +300,15 @@ function sql_verify_migration_outcome(PDO $pdo, string $filename): void
                 return $t1 === 'decimal' && $t2 === 'decimal';
             },
         ],
+        '012_remove_unreferenced_seeded_subject.sql' => [
+            fn() => $tableExists('subjects') && $tableExists('subject_units'),
+            static function () use ($pdo): bool {
+                $orphans = (int) $pdo->query(
+                    'SELECT COUNT(*) FROM subject_units su LEFT JOIN subjects s ON s.id = su.subject_id WHERE s.id IS NULL'
+                )->fetchColumn();
+                return $orphans === 0;
+            },
+        ],
     ];
 
     foreach ($checks[$filename] ?? [] as $idx => $fn) {
