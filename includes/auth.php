@@ -60,7 +60,9 @@ function is_allowed_http_host(string $rawHost): bool
         return false;
     }
     if (!defined('APP_ALLOWED_HOSTS') || trim(APP_ALLOWED_HOSTS) === '') {
-        return true;
+        // Fail closed when HTTPS enforcement is enabled (staging/production) so an empty
+        // or missing allow-list can never silently permit arbitrary Host headers.
+        return !(defined('APP_FORCE_HTTPS') && APP_FORCE_HTTPS);
     }
 
     $entries = array_filter(array_map(static fn(string $h): string => strtolower(trim($h)), explode(',', APP_ALLOWED_HOSTS)));
@@ -109,6 +111,12 @@ function build_https_redirect_url(string $rawHost, string $rawUri = '/'): ?strin
 }
 
 if (PHP_SAPI !== 'cli') {
+    if (APP_FORCE_HTTPS && (!defined('APP_ALLOWED_HOSTS') || trim(APP_ALLOWED_HOSTS) === '')) {
+        error_log('Configuration error: OES_ALLOWED_HOSTS must be configured when OES_FORCE_HTTPS=true.');
+        http_response_code(500);
+        header('Content-Type: text/plain; charset=utf-8');
+        exit('Server host allow-list is not configured.');
+    }
     $rawHttpHost = (string) ($_SERVER['HTTP_HOST'] ?? '');
     if (!is_allowed_http_host($rawHttpHost)) {
         http_response_code(400);

@@ -262,7 +262,61 @@ PHP;
         proc_close($hProc);
     }
 
-    // Docker / staging env propagation static checks
+    // Fail-safe check: empty OES_ALLOWED_HOSTS with OES_FORCE_HTTPS=true MUST fail closed (never allow arbitrary hosts)
+    $fcEnv = getenv();
+    $fcEnv['OES_FORCE_HTTPS'] = 'true';
+    $fcEnv['OES_ALLOWED_HOSTS'] = '';
+    $fcCode = <<<'PHP'
+require 'includes/auth.php';
+$ok = !is_allowed_http_host('staging-exam.kunalpetare.in')
+   && !is_allowed_http_host('evil.attacker.com')
+   && build_https_redirect_url('staging-exam.kunalpetare.in', '/login.php') === null;
+exit($ok ? 0 : 1);
+PHP;
+    $fcProc = proc_open([PHP_BINARY, '-r', $fcCode], [0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']], $fcPipes, $root, $fcEnv);
+    fclose($fcPipes[0]); fclose($fcPipes[1]); fclose($fcPipes[2]);
+    t('SEC_EMPTY_ALLOWLIST_FAIL_CLOSED', proc_close($fcProc) === 0);
+
+    // Local dev compatibility: OES_FORCE_HTTPS=false with empty OES_ALLOWED_HOSTS allows valid localhost
+    $devEnv = getenv();
+    $devEnv['OES_FORCE_HTTPS'] = 'false';
+    $devEnv['OES_ALLOWED_HOSTS'] = '';
+    $devCode = "require 'includes/auth.php'; exit(is_allowed_http_host('localhost') && !is_allowed_http_host('evil..com') ? 0 : 1);";
+    $devProc = proc_open([PHP_BINARY, '-r', $devCode], [0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']], $devPipes, $root, $devEnv);
+    fclose($devPipes[0]); fclose($devPipes[1]); fclose($devPipes[2]);
+    t('SEC_DEV_EMPTY_ALLOWLIST_OK', proc_close($devProc) === 0);
+
+    // Real HTTP fail-closed test (OES_FORCE_HTTPS=true + empty OES_ALLOWED_HOSTS -> HTTP 500)
+    $fcPort = 18096;
+    $fcSrv = proc_open([PHP_BINARY, '-S', "127.0.0.1:{$fcPort}", '-t', $root], [0=>['pipe','r'],1=>['file','NUL','a'],2=>['file','NUL','a']], $fcSrvPipes, $root, $fcEnv);
+    fclose($fcSrvPipes[0]);
+    try {
+        $readyFc = false;
+        for ($i = 0; $i < 30; $i++) {
+            $fp = @fsockopen('127.0.0.1', $fcPort, $en, $es, 0.2);
+            if ($fp) { fclose($fp); $readyFc = true; break; }
+            usleep(100000);
+        }
+        $fp = $readyFc ? fsockopen('127.0.0.1', $fcPort, $en, $es, 5) : false;
+        $fcStatus = 0; $fcLoc = '';
+        if ($fp) {
+            fwrite($fp, "GET /login.php HTTP/1.1\r\nHost: staging-exam.kunalpetare.in\r\nConnection: close\r\n\r\n");
+            $resp = stream_get_contents($fp) ?: '';
+            fclose($fp);
+            if (preg_match('#^HTTP/\d\.\d\s+(\d{3})#', $resp, $m)) $fcStatus = (int) $m[1];
+            if (preg_match('/^Location:\s*(.+)$/mi', $resp, $m)) $fcLoc = trim($m[1]);
+        }
+        t('SEC_HTTP_EMPTY_ALLOWLIST_500', $fcStatus === 500 && $fcLoc === '', "status={$fcStatus}");
+    } finally {
+        $st = proc_get_status($fcSrv);
+        if ($st['running']) {
+            if (DIRECTORY_SEPARATOR === '\\') exec('taskkill /PID ' . (int) $st['pid'] . ' /T /F >NUL 2>&1');
+            else proc_terminate($fcSrv);
+        }
+        proc_close($fcSrv);
+    }
+
+    // Docker / staging env propagation + hardened Nginx static checks
     $envEx = (string) file_get_contents($root . '/.env.example');
     $dcSrc = (string) file_get_contents($root . '/docker-compose.yml');
     $shSrc = (string) file_get_contents($root . '/docker/deploy-staging-ec2.sh');
@@ -271,8 +325,76 @@ PHP;
         str_contains($envEx, 'OES_ALLOWED_HOSTS=staging-exam.kunalpetare.in')
         && str_contains($dcSrc, 'OES_ALLOWED_HOSTS: ${OES_ALLOWED_HOSTS:-}')
         && str_contains($shSrc, 'OES_ALLOWED_HOSTS=${DOMAIN}')
-        && str_contains($shSrc, "grep -q '^OES_ALLOWED_HOSTS='")
+        && str_contains($shSrc, "CUR_ALLOWED_HOSTS=")
         && !str_contains($authSrc, "header('Location: https://' . \$host"));
+
+    t('NGINX_HOST_HARDENING',
+        str_contains($shSrc, 'listen 80 default_server;')
+        && str_contains($shSrc, 'listen 443 ssl default_server;')
+        && str_contains($shSrc, 'return 301 https://${DOMAIN}\$request_uri;')
+        && !str_contains($shSrc, 'return 301 https://\$host')
+        && str_contains($shSrc, 'if (\$http_host !~* "^${DOMAIN_RE}(:443)?\$") { return 400; }')
+        && str_contains($shSrc, 'proxy_set_header Host ${DOMAIN};')
+        && !str_contains($shSrc, 'proxy_set_header Host \$host;')
+        && str_contains($shSrc, 'location ^~ /.well-known/acme-challenge/'));
+
+    // Test actual .env update logic from deploy-staging-ec2.sh (missing, empty, quoted-empty, custom)
+    $bashBin = is_file('C:\\Program Files\\Git\\bin\\bash.exe') ? 'C:\\Program Files\\Git\\bin\\bash.exe' : 'bash';
+    $startPos = strpos($shSrc, '  CUR_ALLOWED_HOSTS=');
+    $endPos   = $startPos !== false ? strpos($shSrc, '  chmod 600 "$APP_DIR/.env"', $startPos) : false;
+    $snippet  = ($startPos !== false && $endPos !== false) ? substr($shSrc, $startPos, $endPos - $startPos) : '';
+    $envTestScript = <<<BASH
+set -euo pipefail
+DOMAIN="staging-exam.kunalpetare.in"
+run_update() {
+  local APP_DIR="\$1"
+{$snippet}
+}
+TDIR="\$(mktemp -d)"
+trap 'rm -rf "\$TDIR"' EXIT
+
+# 1. Missing key (twice for idempotence)
+printf 'OES_DB_PASS=keep_secret_1\nOES_FORCE_HTTPS=true\n' > "\$TDIR/.env"
+run_update "\$TDIR" >/dev/null
+run_update "\$TDIR" >/dev/null
+grep -qx 'OES_DB_PASS=keep_secret_1' "\$TDIR/.env"
+test "\$(grep -c '^OES_ALLOWED_HOSTS=' "\$TDIR/.env")" -eq 1
+grep -qx 'OES_ALLOWED_HOSTS=staging-exam.kunalpetare.in' "\$TDIR/.env"
+
+# 2. Empty value
+printf 'OES_DB_PASS=keep_secret_2\nOES_ALLOWED_HOSTS=\n' > "\$TDIR/.env"
+run_update "\$TDIR" >/dev/null
+run_update "\$TDIR" >/dev/null
+grep -qx 'OES_DB_PASS=keep_secret_2' "\$TDIR/.env"
+test "\$(grep -c '^OES_ALLOWED_HOSTS=' "\$TDIR/.env")" -eq 1
+grep -qx 'OES_ALLOWED_HOSTS=staging-exam.kunalpetare.in' "\$TDIR/.env"
+
+# 3. Double-quoted empty & single-quoted empty
+printf 'OES_DB_PASS=keep_secret_3\nOES_ALLOWED_HOSTS=""\n' > "\$TDIR/.env"
+run_update "\$TDIR" >/dev/null
+grep -qx 'OES_DB_PASS=keep_secret_3' "\$TDIR/.env"
+grep -qx 'OES_ALLOWED_HOSTS=staging-exam.kunalpetare.in' "\$TDIR/.env"
+
+printf "OES_DB_PASS=keep_secret_4\nOES_ALLOWED_HOSTS=''\n" > "\$TDIR/.env"
+run_update "\$TDIR" >/dev/null
+grep -qx 'OES_DB_PASS=keep_secret_4' "\$TDIR/.env"
+grep -qx 'OES_ALLOWED_HOSTS=staging-exam.kunalpetare.in' "\$TDIR/.env"
+
+# 4. Existing non-empty custom allow-list preserved verbatim
+printf 'OES_DB_PASS=keep_secret_5\nOES_ALLOWED_HOSTS=custom.example.edu,staging-exam.kunalpetare.in\n' > "\$TDIR/.env"
+run_update "\$TDIR" >/dev/null
+grep -qx 'OES_DB_PASS=keep_secret_5' "\$TDIR/.env"
+grep -qx 'OES_ALLOWED_HOSTS=custom.example.edu,staging-exam.kunalpetare.in' "\$TDIR/.env"
+echo "ENV_OK"
+BASH;
+    $ep = proc_open([$bashBin, '-s'], [0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']], $epPipes, $root);
+    fwrite($epPipes[0], $envTestScript);
+    fclose($epPipes[0]);
+    $epOut = trim((string) stream_get_contents($epPipes[1]));
+    $epErr = trim((string) stream_get_contents($epPipes[2]));
+    fclose($epPipes[1]); fclose($epPipes[2]);
+    $epRc = proc_close($ep);
+    t('ENV_UPDATE_MISSING_EMPTY_CUSTOM', $snippet !== '' && $epRc === 0 && str_contains($epOut, 'ENV_OK'), "rc={$epRc}" . ($epErr ? " err={$epErr}" : ''));
 
     t('SEC_REQ_TEACHER_MFA_403', str_contains($authSrc, 'unauthorized_teacher_access') && str_contains($authSrc, "empty(\$_SESSION['super_admin_mfa_ok'])"));
 
