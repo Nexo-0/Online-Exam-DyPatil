@@ -166,11 +166,114 @@ try {
     $teSrc = (string) file_get_contents($root . '/take-exam.php');
     t('EXAM_DECIMAL_AND_LOCK', str_contains($teSrc, 'SELECT id FROM users WHERE id = ? FOR UPDATE') && str_contains($teSrc, '$displayMarksPerQ'));
 
-    // 7. BUG-SEC-01 & BUG-SEC-02
+    // 7. BUG-SEC-01 & BUG-SEC-02 & BUG-REVIEW-01 (Host allow-list, ports, HTTPS redirect & Docker propagation)
     t('SEC_HOST_VALID', validate_http_host('exam.example.edu') === 'exam.example.edu'
+        && validate_http_host('EXAM.EXAMPLE.EDU:443') === 'exam.example.edu:443'
         && validate_http_host('evil.attacker.com') === 'localhost'
+        && validate_http_host('evil.attacker.com:443') === 'localhost'
+        && validate_http_host('exam.example.edu.evil.com') === 'localhost'
+        && validate_http_host('exam.example.edu:0') === 'localhost'
+        && validate_http_host('exam.example.edu:99999') === 'localhost'
+        && validate_http_host('exam.example.edu:080') === 'localhost'
+        && validate_http_host('exam.example.edu:abc') === 'localhost'
+        && validate_http_host('user@exam.example.edu') === 'localhost'
+        && validate_http_host('exam.example.edu/path') === 'localhost'
+        && validate_http_host('-bad.com') === 'localhost'
+        && validate_http_host('a..b.com') === 'localhost'
         && validate_http_host("exam.example.edu\r\nX-Injected: 1") === 'localhost');
+
+    t('SEC_HTTPS_REDIRECT_HELPER',
+        build_https_redirect_url('exam.example.edu', '/login.php?x=1') === 'https://exam.example.edu/login.php?x=1'
+        && build_https_redirect_url('exam.example.edu:8443', '/dashboard.php') === 'https://exam.example.edu:8443/dashboard.php'
+        && build_https_redirect_url('exam.example.edu', '//evil.com/phish') === 'https://exam.example.edu/'
+        && build_https_redirect_url('exam.example.edu', "/ok\r\nInjected: 1") === 'https://exam.example.edu/'
+        && build_https_redirect_url('exam.example.edu', '\\evil') === 'https://exam.example.edu/'
+        && build_https_redirect_url('evil.attacker.com', '/login.php') === null
+        && build_https_redirect_url('exam.example.edu:99999', '/login.php') === null
+        && build_https_redirect_url('', '/login.php') === null);
+
+    // Explicit host:port pinning test in isolated subprocess
+    $pinEnv = getenv();
+    $pinEnv['OES_ALLOWED_HOSTS'] = 'staging-exam.kunalpetare.in,localhost:8080';
+    $pinCode = <<<'PHP'
+require 'includes/auth.php';
+$ok = is_allowed_http_host('staging-exam.kunalpetare.in')
+   && is_allowed_http_host('staging-exam.kunalpetare.in:443')
+   && is_allowed_http_host('localhost:8080')
+   && !is_allowed_http_host('localhost:9090')
+   && !is_allowed_http_host('localhost')
+   && !is_allowed_http_host('evil.attacker.com')
+   && build_https_redirect_url('staging-exam.kunalpetare.in', '/login.php') === 'https://staging-exam.kunalpetare.in/login.php'
+   && build_https_redirect_url('localhost:9090', '/login.php') === null;
+exit($ok ? 0 : 1);
+PHP;
+    $pinProc = proc_open([PHP_BINARY, '-r', $pinCode], [0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']], $pinPipes, $root, $pinEnv);
+    fclose($pinPipes[0]); fclose($pinPipes[1]); fclose($pinPipes[2]);
+    t('SEC_HOST_PORT_PIN', proc_close($pinProc) === 0);
+
+    // Real HTTP integration test for HTTPS redirect & invalid Host rejection (400)
+    $hEnv = getenv();
+    $hEnv['OES_FORCE_HTTPS'] = 'true';
+    $hEnv['OES_TRUST_PROXY'] = 'true';
+    $hEnv['OES_ALLOWED_HOSTS'] = 'staging-exam.kunalpetare.in';
+    $hPort = 18097;
+    $hProc = proc_open([PHP_BINARY, '-S', "127.0.0.1:{$hPort}", '-t', $root], [0=>['pipe','r'],1=>['file','NUL','a'],2=>['file','NUL','a']], $hPipes, $root, $hEnv);
+    fclose($hPipes[0]);
+    try {
+        $ready = false;
+        for ($i = 0; $i < 30; $i++) {
+            $fp = @fsockopen('127.0.0.1', $hPort, $en, $es, 0.2);
+            if ($fp) { fclose($fp); $ready = true; break; }
+            usleep(100000);
+        }
+        $rawHttp = function (string $path, array $hdrs) use ($hPort): array {
+            $fp = fsockopen('127.0.0.1', $hPort, $en, $es, 5);
+            $req = "GET {$path} HTTP/1.1\r\n" . implode("\r\n", $hdrs) . "\r\nConnection: close\r\n\r\n";
+            fwrite($fp, $req);
+            $resp = stream_get_contents($fp) ?: '';
+            fclose($fp);
+            [$head, $body] = array_pad(explode("\r\n\r\n", $resp, 2), 2, '');
+            $status = 0;
+            if (preg_match('#^HTTP/\d\.\d\s+(\d{3})#', $head, $m)) $status = (int) $m[1];
+            $loc = '';
+            if (preg_match('/^Location:\s*(.+)$/mi', $head, $m)) $loc = trim($m[1]);
+            return ['status' => $status, 'location' => $loc, 'body' => $body];
+        };
+        $rValidRedir = $rawHttp('/login.php', ['Host: staging-exam.kunalpetare.in']);
+        $rEvilHttp   = $rawHttp('/login.php', ['Host: evil.attacker.com']);
+        $rEvilHttps  = $rawHttp('/login.php', ['Host: evil.attacker.com', 'X-Forwarded-Proto: https']);
+        $rBadPort    = $rawHttp('/login.php', ['Host: staging-exam.kunalpetare.in:99999']);
+        $rValidHttps = $rawHttp('/login.php', ['Host: staging-exam.kunalpetare.in', 'X-Forwarded-Proto: https']);
+        $rHealth     = $rawHttp('/health.php', ['Host: 127.0.0.1:' . $hPort]);
+        $httpOk = $ready
+            && $rValidRedir['status'] === 301 && $rValidRedir['location'] === 'https://staging-exam.kunalpetare.in/login.php'
+            && $rEvilHttp['status'] === 400 && $rEvilHttp['location'] === ''
+            && $rEvilHttps['status'] === 400
+            && $rBadPort['status'] === 400
+            && $rValidHttps['status'] === 200
+            && in_array($rHealth['status'], [200, 503], true) && str_contains($rHealth['body'], '"ok":');
+        t('SEC_HTTP_HOST_ENFORCE', $httpOk, "redir={$rValidRedir['status']}:{$rValidRedir['location']} evilH={$rEvilHttp['status']} evilS={$rEvilHttps['status']} badP={$rBadPort['status']} okS={$rValidHttps['status']} hp={$rHealth['status']}");
+    } finally {
+        $hst = proc_get_status($hProc);
+        if ($hst['running']) {
+            if (DIRECTORY_SEPARATOR === '\\') exec('taskkill /PID ' . (int) $hst['pid'] . ' /T /F >NUL 2>&1');
+            else proc_terminate($hProc);
+        }
+        proc_close($hProc);
+    }
+
+    // Docker / staging env propagation static checks
+    $envEx = (string) file_get_contents($root . '/.env.example');
+    $dcSrc = (string) file_get_contents($root . '/docker-compose.yml');
+    $shSrc = (string) file_get_contents($root . '/docker/deploy-staging-ec2.sh');
     $authSrc = (string) file_get_contents($root . '/includes/auth.php');
+    t('DOCKER_ALLOWED_HOSTS_WIRE',
+        str_contains($envEx, 'OES_ALLOWED_HOSTS=staging-exam.kunalpetare.in')
+        && str_contains($dcSrc, 'OES_ALLOWED_HOSTS: ${OES_ALLOWED_HOSTS:-}')
+        && str_contains($shSrc, 'OES_ALLOWED_HOSTS=${DOMAIN}')
+        && str_contains($shSrc, "grep -q '^OES_ALLOWED_HOSTS='")
+        && !str_contains($authSrc, "header('Location: https://' . \$host"));
+
     t('SEC_REQ_TEACHER_MFA_403', str_contains($authSrc, 'unauthorized_teacher_access') && str_contains($authSrc, "empty(\$_SESSION['super_admin_mfa_ok'])"));
 
     // 8. Fractional marks/score display & calculation audit (all affected pages)

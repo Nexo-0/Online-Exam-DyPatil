@@ -43,10 +43,25 @@ Copy `.env.example` to `/opt/online-exam/.env` (`chmod 600 .env`) and fill in un
 | `OES_APP_DEBUG` | Always `false` in production |
 | `OES_FORCE_HTTPS` | `true` in production |
 | `OES_TRUST_PROXY` | `true` behind host Nginx / Caddy / ALB TLS terminator |
+| `OES_ALLOWED_HOSTS` | Comma-separated allow-list of permitted HTTP `Host` values (e.g. `staging-exam.kunalpetare.in`). Invalid or untrusted `Host` headers are rejected with `HTTP 400`. |
 | `OES_HMAC_SECRET` | 64-hex secret: `php -r "echo bin2hex(random_bytes(32));"` |
 | `OES_SUPERADMIN_EMAIL` | Optional strict allow-list email pin |
 
 On fresh `mariadb_data` initialization, `docker/db-init/01-init-users.sh` automatically creates both separated users with strict least-privilege grants.
+
+### Updating an Existing `.env` Without Overwriting Credentials
+If an existing staging or production `.env` was created before `OES_ALLOWED_HOSTS` was added, append it safely without modifying any existing secrets:
+
+```bash
+ENV_FILE=/opt/online-exam-staging/.env
+if ! grep -q '^OES_ALLOWED_HOSTS=' "$ENV_FILE"; then
+  printf '\nOES_ALLOWED_HOSTS=staging-exam.kunalpetare.in\n' >> "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+fi
+docker compose --env-file "$ENV_FILE" -p oes_staging up -d --no-deps app
+```
+
+*(Never replace an existing `.env` with `.env.example`.)*
 
 ---
 

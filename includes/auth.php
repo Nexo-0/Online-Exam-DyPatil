@@ -9,11 +9,122 @@ require_once __DIR__ . '/security.php';
 
 send_security_headers();
 
-if (APP_FORCE_HTTPS && PHP_SAPI !== 'cli' && !is_https_request()) {
-    $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
-    $uri  = $_SERVER['REQUEST_URI'] ?? '/';
-    header('Location: https://' . $host . $uri, true, 301);
-    exit;
+/**
+ * Parses and syntactically validates an HTTP Host header value.
+ * Returns ['full' => string, 'host' => string, 'port' => ?int] or null if malformed.
+ */
+function parse_http_host(string $rawHost): ?array
+{
+    $host = trim($rawHost);
+    if ($host === '' || preg_match('/[\r\n\0\s\/\\\\@]/', $host)) {
+        return null;
+    }
+
+    $hostOnly = $host;
+    $port = null;
+    if (str_contains($host, ':')) {
+        $parts = explode(':', $host);
+        if (count($parts) !== 2) {
+            return null;
+        }
+        [$hostOnly, $portStr] = $parts;
+        if ($portStr === '' || !ctype_digit($portStr)) {
+            return null;
+        }
+        $portNum = (int) $portStr;
+        if ($portNum < 1 || $portNum > 65535 || (string) $portNum !== $portStr) {
+            return null;
+        }
+        $port = $portNum;
+    }
+
+    if ($hostOnly === '' || strlen($hostOnly) > 253) {
+        return null;
+    }
+    if (!preg_match('/^[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*$/', $hostOnly)) {
+        return null;
+    }
+
+    $normHost = strtolower($hostOnly);
+    $full = $port !== null ? "{$normHost}:{$port}" : $normHost;
+    return ['full' => $full, 'host' => $normHost, 'port' => $port];
+}
+
+/**
+ * Checks whether an HTTP Host header is syntactically valid and permitted by APP_ALLOWED_HOSTS.
+ */
+function is_allowed_http_host(string $rawHost): bool
+{
+    $parsed = parse_http_host($rawHost);
+    if ($parsed === null) {
+        return false;
+    }
+    if (!defined('APP_ALLOWED_HOSTS') || trim(APP_ALLOWED_HOSTS) === '') {
+        return true;
+    }
+
+    $entries = array_filter(array_map(static fn(string $h): string => strtolower(trim($h)), explode(',', APP_ALLOWED_HOSTS)));
+    foreach ($entries as $entry) {
+        if ($entry === $parsed['full']) {
+            return true;
+        }
+        // A bare hostname entry (no port) permits that exact host with or without a valid TCP port.
+        if (!str_contains($entry, ':') && $entry === $parsed['host']) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Returns a safe, validated HTTP Host value or 'localhost' fallback (never reflects untrusted input).
+ */
+function validate_http_host(string $rawHost): string
+{
+    $parsed = parse_http_host($rawHost);
+    if ($parsed === null || !is_allowed_http_host($rawHost)) {
+        return 'localhost';
+    }
+    return $parsed['full'];
+}
+
+/**
+ * Builds a safe HTTPS redirect URL strictly from a validated Host header and sanitized relative URI.
+ * Returns null if the Host header is malformed or outside APP_ALLOWED_HOSTS.
+ */
+function build_https_redirect_url(string $rawHost, string $rawUri = '/'): ?string
+{
+    if (!is_allowed_http_host($rawHost)) {
+        return null;
+    }
+    $parsed = parse_http_host($rawHost);
+    if ($parsed === null) {
+        return null;
+    }
+    $uri = (string) $rawUri;
+    if ($uri === '' || $uri[0] !== '/' || str_starts_with($uri, '//') || preg_match('/[\r\n\0\\\\]/', $uri)) {
+        $uri = '/';
+    }
+    return 'https://' . $parsed['full'] . $uri;
+}
+
+if (PHP_SAPI !== 'cli') {
+    $rawHttpHost = (string) ($_SERVER['HTTP_HOST'] ?? '');
+    if (!is_allowed_http_host($rawHttpHost)) {
+        http_response_code(400);
+        header('Content-Type: text/plain; charset=utf-8');
+        exit('Invalid Host header.');
+    }
+    if (APP_FORCE_HTTPS && !is_https_request()) {
+        $httpsUrl = build_https_redirect_url($rawHttpHost, (string) ($_SERVER['REQUEST_URI'] ?? '/'));
+        if ($httpsUrl === null) {
+            http_response_code(400);
+            header('Content-Type: text/plain; charset=utf-8');
+            exit('Invalid Host header.');
+        }
+        header('Location: ' . $httpsUrl, true, 301);
+        exit;
+    }
 }
 
 function start_session(): void
@@ -260,22 +371,6 @@ function logout_user(): void
 }
 
 // ---------- URL & Output Helpers ----------
-function validate_http_host(string $rawHost): string
-{
-    $host = trim($rawHost);
-    if ($host === '' || !preg_match('/^[a-zA-Z0-9.\-]+(?::\d{1,5})?$/', $host)) {
-        return 'localhost';
-    }
-    if (defined('APP_ALLOWED_HOSTS') && APP_ALLOWED_HOSTS !== '') {
-        $allowed = array_filter(array_map(static fn(string $h): string => strtolower(trim($h)), explode(',', APP_ALLOWED_HOSTS)));
-        $hostOnly = strtolower((string) preg_replace('/:\d+$/', '', $host));
-        if (!in_array(strtolower($host), $allowed, true) && !in_array($hostOnly, $allowed, true)) {
-            return 'localhost';
-        }
-    }
-    return $host;
-}
-
 function base_url(string $path = ''): string
 {
     $scheme = is_https_request() ? 'https' : 'http';

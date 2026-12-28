@@ -74,6 +74,7 @@ OES_APP_DEBUG=false
 OES_FORCE_HTTPS=true
 OES_TRUST_PROXY=true
 APP_PORT=8080
+OES_ALLOWED_HOSTS=${DOMAIN}
 OES_SUPERADMIN_EMAIL=
 OES_HMAC_SECRET=${HMAC_SECRET}
 OES_DB_HOST=db
@@ -90,6 +91,10 @@ EOF
   echo "Created fresh, random staging database credentials in $APP_DIR/.env"
 else
   echo "Existing .env found; preserving all existing credentials and settings."
+  if ! grep -q '^OES_ALLOWED_HOSTS=' "$APP_DIR/.env"; then
+    printf '\nOES_ALLOWED_HOSTS=%s\n' "$DOMAIN" >> "$APP_DIR/.env"
+    echo "Added missing OES_ALLOWED_HOSTS=${DOMAIN} to existing $APP_DIR/.env."
+  fi
   chmod 600 "$APP_DIR/.env"
 fi
 
