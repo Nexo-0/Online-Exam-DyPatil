@@ -456,6 +456,11 @@ BASH;
         && str_contains($jsSrc, 'window.initExamEngine = initExamEngine')
         && str_contains($jsSrc, "sendEvent('fullscreen_exit'"));
 
+    // 10. Timezone synchronization: MariaDB session NOW() MUST match PHP strtotime()/time() even on UTC containers
+    $dbNowStr = (string) $pdo->query('SELECT NOW()')->fetchColumn();
+    $tzDelta = abs(time() - strtotime($dbNowStr));
+    t('DB_TZ_SYNC', $tzDelta <= 5, "db_now={$dbNowStr}, delta_sec={$tzDelta}, offset=" . db_timezone_offset());
+
     @unlink($fnTmp);
 } finally {
     $rootPdo->exec("DROP DATABASE IF EXISTS `{$tmpDb}`");

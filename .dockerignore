@@ -28,10 +28,19 @@ docker/*
 !docker/php-prod.ini
 !docker/apache-vhost.conf
 
-# Docs, screenshots & dev artifacts
+# Docs, screenshots, tests & dev artifacts
 docs/
+qa-reports/
+tests/
 *.md
 *.log
+*.dump
+*.sqlite
+*.bak
+Dockerfile
+docker-compose*.yml
+.dockerignore
+.gitattributes
 assets/img/screenshots/
 scratch/
 .vscode/

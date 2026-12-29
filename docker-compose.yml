@@ -15,7 +15,13 @@ services:
   db:
     image: mariadb:11.4.4
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     environment:
+      TZ: Asia/Kolkata
       MARIADB_DATABASE: ${OES_DB_NAME:?Set OES_DB_NAME in .env}
       MARIADB_ROOT_PASSWORD: ${OES_DB_ROOT_PASS:?Set OES_DB_ROOT_PASS in .env}
       OES_DB_USER: ${OES_DB_USER:?Set OES_DB_USER in .env}
@@ -35,10 +41,16 @@ services:
       start_period: 20s
 
   app:
+    image: ${OES_IMAGE:-online-exam-system:local}
     build:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     depends_on:
       db:
         condition: service_healthy
@@ -46,6 +58,7 @@ services:
       # Bind strictly to localhost; terminate TLS in host Nginx/Caddy or AWS ALB.
       - "127.0.0.1:${APP_PORT:-8080}:80"
     environment:
+      TZ: Asia/Kolkata
       OES_DB_HOST: db
       OES_DB_PORT: "3306"
       OES_DB_NAME: ${OES_DB_NAME:?Set OES_DB_NAME in .env}
@@ -69,15 +82,22 @@ services:
       start_period: 15s
 
   migrate:
+    image: ${OES_IMAGE:-online-exam-system:local}
     build:
       context: .
       dockerfile: Dockerfile
     profiles: ["ops"]
     restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     depends_on:
       db:
         condition: service_healthy
     environment:
+      TZ: Asia/Kolkata
       OES_DB_HOST: db
       OES_DB_PORT: "3306"
       OES_DB_NAME: ${OES_DB_NAME:?Set OES_DB_NAME in .env}

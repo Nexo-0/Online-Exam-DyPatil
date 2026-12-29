@@ -6,6 +6,29 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../config/config.php';
 
+/**
+ * Returns the numeric UTC offset (e.g. '+05:30') for APP_TIMEZONE so MariaDB
+ * session NOW()/DATE_ADD() always match PHP time()/strtotime() — even when the
+ * database container or EC2 host runs in UTC.
+ */
+function db_timezone_offset(): string
+{
+    static $offset = null;
+    if ($offset !== null) {
+        return $offset;
+    }
+    try {
+        $tz = new DateTimeZone(defined('APP_TIMEZONE') ? APP_TIMEZONE : 'Asia/Kolkata');
+        $secs = $tz->getOffset(new DateTimeImmutable('now', $tz));
+        $sign = $secs >= 0 ? '+' : '-';
+        $abs = abs($secs);
+        $offset = sprintf('%s%02d:%02d', $sign, intdiv($abs, 3600), intdiv($abs % 3600, 60));
+    } catch (Throwable $e) {
+        $offset = '+05:30';
+    }
+    return $offset;
+}
+
 function db(): PDO
 {
     static $pdo = null;
@@ -25,7 +48,7 @@ function db(): PDO
         PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         PDO::ATTR_EMULATE_PREPARES   => false,
-        PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES " . DB_CHARSET . " COLLATE utf8mb4_unicode_ci, sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'",
+        PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES " . DB_CHARSET . " COLLATE utf8mb4_unicode_ci, sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION', time_zone='" . db_timezone_offset() . "'",
     ];
 
     try {
@@ -73,7 +96,7 @@ function migration_db(bool $requireSeparateCreds = false): PDO
         PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         PDO::ATTR_EMULATE_PREPARES   => false,
-        PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES " . DB_CHARSET . " COLLATE utf8mb4_unicode_ci, sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'",
+        PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES " . DB_CHARSET . " COLLATE utf8mb4_unicode_ci, sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION', time_zone='" . db_timezone_offset() . "'",
     ]);
 }
 

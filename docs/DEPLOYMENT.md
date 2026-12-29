@@ -1,104 +1,149 @@
-# AWS EC2 Deployment Guide (Single-Instance Docker Compose)
+# Production Deployment Guide (Docker Hub + AWS EC2)
 
 **DY Patil Polytechnic, Ambi — Online Examination System**  
 **Developed by Kunal Petare**
 
-This guide deploys the application on **one AWS EC2 instance** using **Docker Compose** (PHP 8.2 + Apache + persistent MariaDB 11.4). No Kubernetes, Redis, or multi-node infrastructure is required.
+Simple single-instance deployment using a **private Docker Hub repository** and **immutable Git commit SHA image tags**. EC2 does **not** require a Git checkout to run the application.
 
 ---
 
-## 1. Architecture Overview
+## 1. Target Architecture
 
-| Service | Image | Exposure | DB Account | Purpose |
-|---|---|---|---|---|
-| `db` | `mariadb:11.4.4` | Internal bridge network only (**port `3306` never published**) | Root (bootstrap only) | Persistent `mariadb_data` volume |
-| `app` | Built from `Dockerfile` (`php:8.2.27-apache-bookworm`) | `127.0.0.1:8080 -> 80` (behind host Nginx/Caddy TLS proxy) | Runtime (`SELECT, INSERT, UPDATE, DELETE` only) | Web application (`install.php` excluded via `.dockerignore`) |
-| `migrate` (`ops` profile) | Built from `Dockerfile` | None (one-off CLI container) | Migration DDL account | Schema bootstrap, `migrate.php`, and CLI admin tools |
-
----
-
-## 2. EC2 Prerequisites
-
-- **Ubuntu 22.04/24.04 LTS** or **Amazon Linux 2023** (`t3.small` or larger recommended for 70–80 concurrent students).
-- Security Group inbound rules:
-  - `80/tcp` (HTTP → redirect to HTTPS)
-  - `443/tcp` (HTTPS)
-  - `22/tcp` (SSH — restricted to administrator / deploy IP)
-  - **Never** expose `3306/tcp` or `8080/tcp`.
-- Install Docker Engine + Compose plugin + Nginx + Certbot on the host.
-- Dedicated deploy SSH user with minimal permissions (scoped to the app directory and Docker Compose).
+- **EC2 Instance:** `c7i-flex.xlarge` (4 vCPU, 8 GiB RAM, 40 GiB gp3 EBS)
+- **OS:** Ubuntu Server 24.04 LTS
+- **Reverse Proxy:** Host Nginx with Let's Encrypt HTTPS (`80`/`443` → `127.0.0.1:8080`)
+- **App Container (`app`):** `php:8.2.27-apache-bookworm` (built and pushed to private Docker Hub; `install.php`, secrets, CSVs, dumps, tests, and docs excluded by `.dockerignore`)
+- **Database Container (`db`):** `mariadb:11.4.4` (persistent `mariadb_data` volume; internal network only — **port `3306` never exposed publicly**)
+- **Operations Profile (`migrate`):** Same app image run one-off with `--profile ops` holding DDL migration credentials
+- **Security Groups:** Allow `80/tcp`, `443/tcp`, and restricted `22/tcp` (your IP only). Never expose `3306/tcp` or `8080/tcp`.
+- **Logs:** Docker `json-file` log rotation (`max-size: 10m`, `max-file: 5`) configured on every service.
 
 ---
 
-## 3. Environment & Separated Database Accounts
+## 2. Docker Hub Repository Setup (One-Time)
 
-Copy `.env.example` to `/opt/online-exam/.env` (`chmod 600 .env`) and fill in unique strong random secrets (never commit `.env`):
+1. Sign in to [Docker Hub](https://hub.docker.com/) and create a **private** repository named `online-exam-system` (full name: `YOUR_USERNAME/online-exam-system`).
+2. Create an **Access Token** under **Account Settings → Personal access tokens**:
+   - Developer machine token: `Read & Write`
+   - EC2 server token: `Read-only` (least privilege)
+3. Never hardcode or commit Docker Hub tokens, `.env`, or `.pem` files.
 
-| Variable | Purpose |
-|---|---|
-| `OES_DB_NAME` | Target database name (e.g. `online_exam_system`) |
-| `OES_DB_ROOT_PASS` | MariaDB root password (used only by `db` bootstrap & backups) |
-| `OES_DB_USER` / `OES_DB_PASS` | **Runtime** account (`SELECT, INSERT, UPDATE, DELETE` ONLY) |
-| `OES_DB_MIGRATION_USER` / `OES_DB_MIGRATION_PASS` | **Migration/CLI** account (DDL + DML on `OES_DB_NAME` ONLY) |
-| `OES_APP_DEBUG` | Always `false` in production |
-| `OES_FORCE_HTTPS` | `true` in production |
-| `OES_TRUST_PROXY` | `true` behind host Nginx / Caddy / ALB TLS terminator |
-| `OES_ALLOWED_HOSTS` | Comma-separated allow-list of permitted HTTP `Host` values (e.g. `staging-exam.kunalpetare.in`). Required when `OES_FORCE_HTTPS=true` (fails closed with `HTTP 500` if empty). Invalid or untrusted `Host` headers are rejected with `HTTP 400`. |
-| `OES_HMAC_SECRET` | 64-hex secret: `php -r "echo bin2hex(random_bytes(32));"` |
-| `OES_SUPERADMIN_EMAIL` | Optional strict allow-list email pin |
+---
 
-On fresh `mariadb_data` initialization, `docker/db-init/01-init-users.sh` automatically creates both separated users with strict least-privilege grants.
+## 3. Build & Push Image (Developer Machine)
 
-### Updating an Existing `.env` Without Overwriting Credentials
-If an existing staging or production `.env` was created before `OES_ALLOWED_HOSTS` was added, append it safely without modifying any existing secrets:
+Always tag images with the immutable Git commit SHA (avoid relying on `:latest`):
 
 ```bash
-ENV_FILE=/opt/online-exam-staging/.env
-DOMAIN=staging-exam.kunalpetare.in
-CUR_ALLOWED_HOSTS="$(awk -F= '/^OES_ALLOWED_HOSTS=/{val=substr($0, index($0,"=")+1); gsub(/^[[:space:]"'"'"']+|[[:space:]"'"'"']+$/, "", val); print val; exit}' "$ENV_FILE")"
-if ! grep -q '^OES_ALLOWED_HOSTS=' "$ENV_FILE"; then
-  printf '\nOES_ALLOWED_HOSTS=%s\n' "$DOMAIN" >> "$ENV_FILE"
-elif [ -z "$CUR_ALLOWED_HOSTS" ]; then
-  ENV_TMP="$(mktemp "${ENV_FILE}.XXXXXX")"
-  awk -v d="$DOMAIN" '/^OES_ALLOWED_HOSTS=/{if(!done){print "OES_ALLOWED_HOSTS=" d; done=1; next}} {print}' "$ENV_FILE" > "$ENV_TMP"
-  mv "$ENV_TMP" "$ENV_FILE"
-fi
-chmod 600 "$ENV_FILE"
-docker compose --env-file "$ENV_FILE" -p oes_staging up -d --no-deps app
+# 1. Confirm clean commit on main
+COMMIT_SHA="$(git rev-parse --short=12 HEAD)"
+IMAGE="YOUR_USERNAME/online-exam-system:${COMMIT_SHA}"
+
+# 2. Authenticate with your Read & Write Docker Hub access token
+docker login
+
+# 3. Build the production image
+docker build -t "${IMAGE}" .
+
+# 4. Push the immutable tag
+docker push "${IMAGE}"
 ```
 
-*(Never replace an existing `.env` with `.env.example`.)*
+*(PowerShell equivalent: `$COMMIT_SHA = git rev-parse --short=12 HEAD; docker build -t "YOUR_USERNAME/online-exam-system:$COMMIT_SHA" .; docker push "YOUR_USERNAME/online-exam-system:$COMMIT_SHA"`.)*
 
 ---
 
-## 4. First-Time Fresh Deployment (Docker Compose)
+## 4. EC2 Server Preparation (Ubuntu 24.04 LTS)
+
+Install Docker Engine, Compose plugin, Nginx, and Certbot:
+
+```bash
+sudo apt-get update && sudo apt-get install -y ca-certificates curl nginx certbot python3-certbot-nginx
+curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker "$USER"
+# Log out and back in so docker group membership takes effect.
+```
+
+Create the application directory and copy **only** these 3 files (no Git checkout needed):
+
+```text
+/opt/online-exam/
+├── docker-compose.yml
+├── .env                          (mode 600, created from .env.example)
+└── docker/db-init/01-init-users.sh   (mode 755, required only for fresh mariadb_data)
+```
+
+---
+
+## 5. Environment Variables (`/opt/online-exam/.env`)
+
+Copy `.env.example` to `/opt/online-exam/.env`, run `chmod 600 /opt/online-exam/.env`, and populate strong random values:
+
+| Variable | Value / Notes |
+|---|---|
+| `OES_IMAGE` | `YOUR_USERNAME/online-exam-system:<COMMIT_SHA>` |
+| `OES_APP_DEBUG` | `false` |
+| `OES_FORCE_HTTPS` | `true` |
+| `OES_TRUST_PROXY` | `true` (Nginx terminates TLS) |
+| `APP_PORT` | `8080` (bound strictly to `127.0.0.1:8080`) |
+| `OES_ALLOWED_HOSTS` | Exact allowed domain(s), comma-separated (e.g. `exam.example.edu`). **Required** when `OES_FORCE_HTTPS=true` (fails closed with `HTTP 500` if empty). |
+| `OES_SUPERADMIN_EMAIL` | Optional allow-list pin for Super Admin login |
+| `OES_HMAC_SECRET` | `openssl rand -hex 32` (64 hex chars) |
+| `OES_DB_HOST` | `db` |
+| `OES_DB_PORT` | `3306` |
+| `OES_DB_NAME` | `online_exam_system` |
+| `OES_DB_ROOT_PASS` | Strong random password (`openssl rand -hex 32`) |
+| `OES_DB_USER` / `OES_DB_PASS` | Runtime account (`SELECT, INSERT, UPDATE, DELETE` only) |
+| `OES_DB_MIGRATION_USER` / `OES_DB_MIGRATION_PASS` | Migration/CLI account (DDL + DML on `OES_DB_NAME` only) |
+
+### Updating an Existing `.env` Safely (Without Overwriting Credentials)
+
+```bash
+ENV_FILE=/opt/online-exam/.env
+DOMAIN=exam.example.edu
+CUR="$(awk -F= '/^OES_ALLOWED_HOSTS=/{val=substr($0, index($0,"=")+1); gsub(/^[[:space:]"'"'"']+|[[:space:]"'"'"']+$/, "", val); print val; exit}' "$ENV_FILE")"
+if ! grep -q '^OES_ALLOWED_HOSTS=' "$ENV_FILE"; then
+  printf '\nOES_ALLOWED_HOSTS=%s\n' "$DOMAIN" >> "$ENV_FILE"
+elif [ -z "$CUR" ]; then
+  TMP="$(mktemp "${ENV_FILE}.XXXXXX")"
+  awk -v d="$DOMAIN" '/^OES_ALLOWED_HOSTS=/{if(!done){print "OES_ALLOWED_HOSTS=" d; done=1; next}} {print}' "$ENV_FILE" > "$TMP"
+  mv "$TMP" "$ENV_FILE"
+fi
+chmod 600 "$ENV_FILE"
+```
+
+---
+
+## 6. First-Time Deployment on EC2
 
 ```bash
 cd /opt/online-exam
 
-# 1. Start MariaDB (creates separated runtime & migration accounts automatically)
-docker compose up -d db
+# 1. Authenticate using the Read-only Docker Hub access token
+docker login
 
-# 2. Build app & ops images (install.php is excluded from container image)
-docker compose build app migrate
+# 2. Pull the exact immutable image
+docker compose --env-file .env pull app
 
-# 3. Bootstrap clean base schema (zero sample quizzes) + apply & verify Migrations 001..010
-docker compose --profile ops run --rm migrate php cli/init-fresh-db.php
+# 3. Start MariaDB (runs 01-init-users.sh once to create separated DB accounts)
+docker compose --env-file .env up -d db
+docker compose --env-file .env ps
 
-# 4. Provision the single initial Super Admin with mandatory TOTP MFA + recovery codes
-docker compose --profile ops run --rm migrate php cli/create-superadmin.php "Full Name" "admin@example.edu"
+# 4. Initialize empty schema + apply Migrations 001..012 (0 subjects, 0 units, 0 quizzes)
+docker compose --env-file .env --profile ops run --rm migrate php cli/init-fresh-db.php
 
-# 5. Start the web application container
-docker compose up -d app
+# 5. Create the single initial Super Admin (prompts/reads password securely, prints TOTP + recovery codes)
+docker compose --env-file .env --profile ops run --rm migrate php cli/create-superadmin.php "Full Name" "admin@example.edu"
+
+# 6. Start the web application container (never builds on EC2)
+docker compose --env-file .env up -d --no-build app
 ```
-
-*(Non-Docker bare-metal Apache installs may still use `install.php` once for browser-based setup with mandatory MFA verification and `config/.installed.lock`, then immediately delete `install.php` from the public web root.)*
 
 ---
 
-## 5. Host Reverse Proxy & HTTPS (Nginx + Certbot)
+## 7. Nginx HTTPS Configuration (Hardened Host Validation)
 
-Proxy `443` → `http://127.0.0.1:8080` and pass `X-Forwarded-Proto $scheme` so `APP_TRUST_PROXY=true` detects HTTPS correctly:
+Configure `/etc/nginx/sites-available/online-exam` (symlink to `sites-enabled/`, replace `exam.example.edu`):
 
 ```nginx
 server {
@@ -124,6 +169,7 @@ server {
     server_name _;
     ssl_certificate /etc/letsencrypt/live/exam.example.edu/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/exam.example.edu/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
     return 400;
 }
 
@@ -132,84 +178,73 @@ server {
     server_name exam.example.edu;
     ssl_certificate /etc/letsencrypt/live/exam.example.edu/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/exam.example.edu/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    client_max_body_size 20m;
 
     # Reject untrusted Host headers before ANY route (including /health.php).
     if ($http_host !~* "^exam\.example\.edu(:443)?$") { return 400; }
 
     location ~ ^/(config|database|includes|cli|\.git)(/|$) { deny all; }
-    location ~ (^\.env|\.(sql|csv|log|env|local|lock|md|yml|yaml|bak|old|sh|bat|ps1)$) { deny all; }
+    location ~* (^|/)\.env|\.(sql|csv|log|env|local|lock|md|yml|yaml|bak|old|sh|bat|ps1)$ { deny all; }
 
     location / {
         proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
         proxy_set_header Host exam.example.edu;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 120s;
+        proxy_redirect off;
     }
 }
 ```
 
-Issue TLS certificate: `sudo certbot --nginx -d exam.example.edu`.
+Obtain the certificate first via `sudo certbot certonly --webroot -w /var/www/certbot -d exam.example.edu`, then validate & reload with `sudo nginx -t && sudo systemctl reload nginx`.
 
 ---
 
-## 6. GitHub Actions Deployment & Required Approvals
+## 8. Health Checks & Post-Deploy Verification
 
-Workflow: `.github/workflows/deploy.yml`
-
-- **Pushes and PRs to `main` or `production`:** Run **validation checks only** (PHP lint, JS syntax, `sql_runner.php` parse check, `docker compose config`, secret scan). **They never auto-deploy.**
-- **Production deployment:** Requires **both**:
-  1. Manual `workflow_dispatch` with `confirm_release = DEPLOY` and an approved `release_ref` (tag or commit SHA), **and**
-  2. GitHub Environment **Required Reviewers** enabled in **Settings → Environments → `production`**.
-
-Required GitHub Secrets:
-
-| Secret | Description |
-|---|---|
-| `AWS_HOST` | EC2 hostname / IP |
-| `AWS_USER` | Dedicated SSH deploy user |
-| `AWS_SSH_PRIVATE_KEY` | Dedicated deploy SSH private key |
-| `AWS_SSH_KNOWN_HOSTS` | **Pinned** host key output from `ssh-keyscan -H <host>` (prevents TOFU MITM) |
-| `AWS_APP_PATH` | `/opt/online-exam` |
-| `PROD_HEALTH_URL` | `https://exam.example.edu/health.php` |
-
-Deployment order:
-1. `rsync` release files **without `--delete`** (never wipes persistent uploads, `.env`, or backups).
-2. `docker compose build app migrate`.
-3. `docker compose up -d db`.
-4. `docker compose --profile ops run --rm migrate php database/migrations/migrate.php` (fail-fast; stops deploy on any error).
-5. `docker compose up -d --no-deps app`.
-6. Retries `GET /health.php` up to 6 times expecting `{"ok":true}` — fails loudly if unhealthy.
-
----
-
-## 7. Post-Deployment Verification
-
-- `GET https://exam.example.edu/health.php` → `HTTP 200 {"ok":true,"status":"healthy"}`.
-- `GET https://exam.example.edu/install.php` → `HTTP 404` (excluded from image).
-- Direct requests to `/config/config.php`, `/database/schema.sql`, `/includes/db.php`, `/.env`, `/*.csv`, `/README.md` → `HTTP 403`.
-- Verify runtime DB user cannot run DDL (`SHOW GRANTS` shows `SELECT, INSERT, UPDATE, DELETE` only).
-- Verify Student, Teacher Admin, and Super Admin (with MFA) logins and `HTTP 403` for Teacher Admin on `/superadmin/*`.
-
----
-
-## 8. Backup, Restore & Rollback
-
-### Off-Webroot Backup
 ```bash
-sudo mkdir -p /var/backups/online-exam && sudo chmod 700 /var/backups/online-exam
-docker compose exec -T db mariadb-dump --single-transaction --routines --triggers \
-  -uroot -p"${OES_DB_ROOT_PASS}" "${OES_DB_NAME}" \
-  > "/var/backups/online-exam/backup_$(date +%Y%m%d_%H%M%S).sql"
+# Container health & port exposure (3306 must NOT be bound to host)
+docker compose --env-file .env ps
+
+# App health endpoint
+curl -fsS https://exam.example.edu/health.php
+# Expected: {"ok":true,"status":"healthy"}
+
+# Verify blocked paths & invalid Host rejection
+curl -s -o /dev/null -w "%{http_code}\n" https://exam.example.edu/install.php              # 404
+curl -s -o /dev/null -w "%{http_code}\n" https://exam.example.edu/config/config.php        # 403
+curl -s -o /dev/null -w "%{http_code}\n" --resolve exam.example.edu:443:<EC2_IP> -H "Host: evil.example.com" https://exam.example.edu/health.php  # 400
 ```
 
-### Restore
-```bash
-docker compose exec -T db mariadb -uroot -p"${OES_DB_ROOT_PASS}" "${OES_DB_NAME}" \
-  < /var/backups/online-exam/backup_YYYYMMDD_HHMMSS.sql
-```
+---
 
-### Rollback
-1. Re-run `workflow_dispatch` with the previous approved tag (e.g., `v1.0.0`) and `confirm_release = DEPLOY`.
-2. If a migration changed schema incompatibly, restore the pre-release SQL backup above.
-3. Verify `GET /health.php` returns `{"ok":true}`.
+## 9. Updating to a New Release
+
+1. **Back up the database first** — see [BACKUP-RESTORE.md](BACKUP-RESTORE.md).
+2. Update `OES_IMAGE` in `/opt/online-exam/.env` to the new immutable `COMMIT_SHA` tag.
+3. Pull, migrate, and restart only `app`:
+   ```bash
+   cd /opt/online-exam
+   docker compose --env-file .env pull app
+   docker compose --env-file .env --profile ops run --rm migrate php database/migrations/migrate.php
+   docker compose --env-file .env up -d --no-build --no-deps app
+   curl -fsS https://exam.example.edu/health.php
+   ```
+
+---
+
+## 10. Rollback
+
+1. Set `OES_IMAGE` in `/opt/online-exam/.env` back to the previous known-good `COMMIT_SHA` tag.
+2. Pull and restart `app`:
+   ```bash
+   cd /opt/online-exam
+   docker compose --env-file .env pull app
+   docker compose --env-file .env up -d --no-build --no-deps app
+   curl -fsS https://exam.example.edu/health.php
+   ```
+3. If an incompatible migration was applied, restore the pre-update SQL backup as documented in [BACKUP-RESTORE.md](BACKUP-RESTORE.md).
